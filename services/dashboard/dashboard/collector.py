@@ -14,6 +14,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from .models import Snapshot
@@ -375,7 +376,14 @@ def source_connection(path: Path):
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
     try:
         connection.row_factory = sqlite3.Row
-        connection.create_function("request_error_category", 2, request_error_category, deterministic=True)
+        cached_category = lru_cache(maxsize=1024, typed=True)(request_error_category)
+
+        def category(status_code, error):
+            if isinstance(error, (str, bytes)) and len(error) > 2048:
+                return request_error_category(status_code, error)
+            return cached_category(status_code, error)
+
+        connection.create_function("request_error_category", 2, category, deterministic=True)
         connection.execute("PRAGMA query_only=ON")
         connection.set_authorizer(read_authorizer)
         deadline = time.monotonic() + 8
@@ -738,6 +746,10 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
         first_present = ("first_response_ms IS NOT NULL" if include_first_response else "0")
         summary_sql = f"""
           SELECT CAST((created_at + 28800) / 86400 AS INTEGER) AS day_id,
+            CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
+              THEN request_error_category(status_code,error) END AS category,
+            CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
+              THEN status_code END AS failure_status,
             COUNT(*) AS requests,
             SUM(CASE WHEN status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS success,
             SUM(CASE WHEN status_code >= 200 AND status_code <= 299 AND {duration_present}
@@ -748,9 +760,10 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
               THEN {first_total} ELSE 0 END) AS first_response_total,
             SUM(CASE WHEN status_code >= 200 AND status_code <= 299 AND {first_present}
               THEN 1 ELSE 0 END) AS first_response_count,
-            MAX(CASE WHEN status_code >= 200 AND status_code <= 299 THEN created_at ELSE NULL END) AS last_success_at
+            MAX(CASE WHEN status_code >= 200 AND status_code <= 299 THEN created_at END) AS last_success_at,
+            MAX(CASE WHEN NOT (status_code >= 200 AND status_code <= 299) THEN created_at END) AS last_failure_at
           FROM request_logs WHERE created_at < ?
-          GROUP BY day_id ORDER BY day_id
+          GROUP BY day_id,category,failure_status ORDER BY day_id
         """
         try:
             summary_rows = connection.execute(summary_sql, (end,)).fetchall()
@@ -766,15 +779,6 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
                 continue
             raise
 
-    failure_sql = """
-      SELECT CAST((created_at + 28800) / 86400 AS INTEGER) AS day_id,
-        request_error_category(status_code,error) AS category,
-        status_code,COUNT(*) AS requests,MAX(created_at) AS last_failure_at
-      FROM request_logs
-      WHERE created_at < ? AND NOT (status_code >= 200 AND status_code <= 299)
-      GROUP BY day_id,category,status_code ORDER BY day_id
-    """
-    failure_rows = connection.execute(failure_sql, (end,)).fetchall()
     states = {}
     for row in summary_rows:
         day_id = safe_number(row["day_id"])
@@ -789,19 +793,16 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
         state["first_response_count"] += safe_number(row["first_response_count"])
         if row["last_success_at"] is not None:
             state["last_success_at"] = max(state["last_success_at"] or 0, safe_number(row["last_success_at"]))
-    for row in failure_rows:
-        day_id = safe_number(row["day_id"])
-        state = states.setdefault(day_id, _request_health_day())
-        count = safe_number(row["requests"])
         category = row["category"]
-        if category not in state["error_categories"]:
-            category = "unknown_error"
-        state["error_categories"][category] += count
-        status_code = row["status_code"]
-        if type(status_code) is int and 100 <= status_code <= 599:
-            state["failure_statuses"][status_code] = state["failure_statuses"].get(status_code, 0) + count
-        if row["last_failure_at"] is not None:
-            state["last_failure_at"] = max(state["last_failure_at"] or 0, safe_number(row["last_failure_at"]))
+        if category is not None:
+            if category not in state["error_categories"]:
+                category = "unknown_error"
+            state["error_categories"][category] += requests
+            status_code = row["failure_status"]
+            if type(status_code) is int and 100 <= status_code <= 599:
+                state["failure_statuses"][status_code] = state["failure_statuses"].get(status_code, 0) + requests
+            if row["last_failure_at"] is not None:
+                state["last_failure_at"] = max(state["last_failure_at"] or 0, safe_number(row["last_failure_at"]))
 
     local_epoch = int(today.timestamp()) + 8 * 3600
     today_id = local_epoch // 86400
@@ -916,11 +917,13 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
             SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_requests,
             SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS today_success,
             SUM(CASE WHEN created_at >= ? AND status_code = 499 THEN 1 ELSE 0 END) AS today_cancelled,
-            SUM(CASE WHEN created_at >= ? AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS today_overloads,
+            SUM(CASE WHEN created_at >= ? AND error IS NOT NULL AND error <> ''
+              AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS today_overloads,
             COUNT(*) AS week_requests,
             SUM(CASE WHEN status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS week_success,
             SUM(CASE WHEN status_code = 499 THEN 1 ELSE 0 END) AS week_cancelled,
-            SUM(CASE WHEN request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS week_overloads
+            SUM(CASE WHEN error IS NOT NULL AND error <> ''
+              AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS week_overloads
           FROM request_logs
           WHERE created_at >= ? AND created_at < ? AND model IS NOT NULL
           GROUP BY model

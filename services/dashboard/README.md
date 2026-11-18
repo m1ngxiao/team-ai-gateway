@@ -35,7 +35,9 @@ DASHBOARD_SNAPSHOT=./data/snapshot.json \
     --no-proxy-headers --no-access-log
 ```
 
-访问 `http://127.0.0.1:48763`。会话保存在进程内，使用单 worker；重启服务使既有会话失效。`--rotate --private-dir ./private --prompt-password` 可轮换查看者密码，随后只需重启看板服务。
+访问 `http://127.0.0.1:48763`。默认使用单 worker，进程内会话有效期为 8 小时，重启服务后需重新登录。
+
+要启用永久会话，请创建一个仅看板服务用户可读写的目录，并将 `DASHBOARD_SESSION_DB` 指向其中的 SQLite 文件，例如 `./private/sessions/sessions.sqlite3`。Docker 部署需将此目录以读写方式挂载到看板容器（UID/GID 10001），并将环境变量指向容器内路径。会话数据库独立于网关业务数据库。服务器持久保存会话，无到期时间。浏览器 Cookie 的有效期为 400 天，在读取会话或快照时续期，实际保留时间也受浏览器策略约束。退出登录会注销当前会话。使用 `--rotate --private-dir ./private --prompt-password` 轮换查看者密码并重启看板服务，可注销旧密码下的所有会话。
 
 采集器默认约每 60 秒更新；`--source-db` 可覆盖配置里的路径，供容器使用。连接以只读模式打开数据库，并按表和列白名单限制查询。运行时必须能读取 SQLite WAL/SHM 文件；容器应只读挂载数据库所在目录，不要只挂载主数据库文件。快照通过原子替换更新，故障时保留上一份结果。网页对 180 秒以上快照提示延迟，24 小时以上拒绝展示。
 

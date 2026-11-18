@@ -330,6 +330,36 @@ test("errors view supports 14-day selection, layer filtering, and member-only to
   assert.match(elements.get("errors-sig-heading").textContent, /2026-11-13（昨天）/);
 });
 
+test("returning viewer loads session and first snapshot in one request", async () => {
+  const paths = [];
+  const { context, elements } = setup(async (path, options) => {
+    paths.push(path);
+    if (path === "/api/dashboard") {
+      assert.equal(options.headers["X-Dashboard-Bootstrap"], "1");
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => name === "X-CSRF-Token" ? "viewer-csrf" : null },
+        json: async () => ({ data: fixture, stale: false, age_seconds: 5 }),
+      };
+    }
+    assert.equal(path, "/api/live");
+    return { ok: true, json: async () => ({ total: 0, accounts: {}, available: true }) };
+  });
+  await vm.runInContext("bootstrap()", context);
+  assert.deepEqual(paths, ["/api/dashboard", "/api/live"]);
+  assert.equal(elements.get("app-shell").hidden, false);
+  assert.equal(elements.get("login-panel").hidden, true);
+  assert.match(elements.get("freshness-pill").textContent, /5s/);
+});
+
+test("failed server logout leaves the viewer a retry", async () => {
+  const { context, elements } = setup(async () => ({ ok: false, status: 503 }));
+  await vm.runInContext('csrfToken = "viewer-csrf"; handleLogout();', context);
+  assert.equal(vm.runInContext("csrfToken", context), "viewer-csrf");
+  assert.match(elements.get("freshness-pill").textContent, /退出失败/);
+});
+
 test("late dashboard response after logout cannot reveal app shell", async () => {
   let resolveDash;
   const { context, elements } = setup((path) => {
@@ -361,7 +391,7 @@ test("groups preserve zero-use groups, model catalog stays literal text, and nul
 
 test("terminal quota modal opens from topbar & personal cabin and toggles origin cleanly", async () => {
   const { context, elements } = setup((path) => {
-    if (path === "/api/session") return Promise.resolve({ ok: false, json: async () => ({}) });
+    if (path === "/api/dashboard") return Promise.resolve({ ok: false, status: 401 });
     return Promise.resolve({ ok: true, json: async () => ({}) });
   });
   await vm.runInContext("bootstrap()", context);

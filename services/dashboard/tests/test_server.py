@@ -1,11 +1,15 @@
 import hashlib
 import json
+import re
+import sqlite3
 import time
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from dashboard.server import create_app
+from dashboard.security import PERSISTENT_COOKIE_AGE
+from dashboard.server import Snapshot, create_app
 
 
 def client(files, public=False):
@@ -26,6 +30,106 @@ def test_anonymous_cannot_read_data(web_files, sample, path):
     assert sample["canary"] not in response.text
     assert "generated_at" not in response.text
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_only_fingerprinted_public_assets_are_immutable(web_files):
+    c, _ = client(web_files)
+    index = c.get("/")
+    assert index.headers["cache-control"] == "no-store"
+    assets = re.findall(r"/static/[a-f0-9]{16}/app[.](?:css|js)", index.text)
+    assert len(assets) == 2
+    for path in assets:
+        asset = c.get(path)
+        assert asset.status_code == c.head(path).status_code == 200
+        assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert "set-cookie" not in asset.headers
+        digest, filename = path.split("/")[-2:]
+        assert hashlib.sha256(asset.content).hexdigest().startswith(digest)
+        legacy = c.get(f"/static/{filename}")
+        assert legacy.content == asset.content and legacy.headers["cache-control"] == "no-store"
+        invalid = c.get(f"/static/0/{filename}")
+        assert invalid.status_code == 404 and invalid.headers["cache-control"] == "no-store"
+
+
+def test_dashboard_bootstrap_authenticates_and_keeps_csrf_out_of_body(web_files):
+    c, origin = client(web_files)
+    options = {"X-Dashboard-Bootstrap": "1", "Accept-Encoding": "gzip"}
+    rejected = c.get("/api/dashboard", headers=options)
+    assert rejected.status_code == 401 and "x-csrf-token" not in rejected.headers
+    csrf = login(c, origin, web_files).json()["csrf"]
+    response = c.get("/api/dashboard", headers=options)
+    assert response.status_code == 200
+    assert response.headers["x-csrf-token"] == csrf
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.headers["cache-control"] == "no-store" and csrf not in response.text
+    assert "x-csrf-token" not in c.get("/api/dashboard").headers
+    web_files["snapshot"].unlink()
+    failed = c.get("/api/dashboard", headers=options)
+    assert failed.status_code == 503 and failed.headers["x-csrf-token"] == csrf
+
+
+def test_snapshot_validation_runs_once_per_file_and_invalid_replacement_fails_closed(web_files, tmp_path):
+    c, origin = client(web_files)
+    login(c, origin, web_files)
+    path = web_files["snapshot"]
+    with patch.object(Snapshot, "model_validate_json", wraps=Snapshot.model_validate_json) as validate:
+        original = c.get("/api/dashboard").json()["data"]
+        assert c.get("/api/dashboard").json()["data"] == original
+        assert validate.call_count == 1
+
+        replacement = tmp_path / "new.json"
+        updated = {**original, "generated_at": original["generated_at"] - 1}
+        replacement.write_text(json.dumps(updated), encoding="utf-8")
+        replacement.replace(path)
+        assert c.get("/api/dashboard").json()["data"] == updated
+        assert validate.call_count == 2
+        path.write_text("{", encoding="utf-8")
+        assert c.get("/api/dashboard").status_code == 503
+        assert validate.call_count == 3
+
+
+def test_persistent_sessions_survive_restart_and_logout_revokes_cookie(web_files, tmp_path, monkeypatch):
+    db = tmp_path / "sessions.sqlite3"
+    monkeypatch.setenv("DASHBOARD_SESSION_DB", str(db))
+    c, origin = client(web_files, public=True)
+    response = login(c, origin, web_files)
+    name = "__Host-dashboard_session"
+    token = c.cookies.get(name)
+    csrf = response.json()["csrf"]
+    assert f"Max-Age={PERSISTENT_COOKIE_AGE}" in response.headers["set-cookie"]
+    assert all(flag in response.headers["set-cookie"] for flag in ("Secure", "HttpOnly", "SameSite=strict"))
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT token_hash FROM sessions").fetchall() == [
+            (hashlib.sha256(token.encode()).hexdigest(),)
+        ]
+
+    replacement, _ = client(web_files, public=True)
+    replacement.cookies.set(name, token)
+    replacement.app.state.auth.ttl = 0
+    assert replacement.app.state.auth.lookup(token, "127.0.0.1:48763") is None
+    renewed = replacement.get("/api/dashboard", headers={"X-Dashboard-Bootstrap": "1"})
+    assert renewed.status_code == 200 and renewed.headers["x-csrf-token"] == csrf
+    assert f"Max-Age={PERSISTENT_COOKIE_AGE}" in renewed.headers["set-cookie"]
+    response = replacement.post("/api/logout", headers={"Origin": origin, "X-CSRF-Token": csrf})
+    assert response.status_code == 200 and "Max-Age=0" in response.headers["set-cookie"]
+    replacement.cookies.set(name, token)
+    assert replacement.get("/api/session").status_code == 401
+
+
+def test_password_rotation_invalidates_persistent_sessions(web_files, tmp_path, monkeypatch):
+    db = tmp_path / "sessions.sqlite3"
+    monkeypatch.setenv("DASHBOARD_SESSION_DB", str(db))
+    c, origin = client(web_files)
+    assert login(c, origin, web_files).status_code == 200
+    token = c.cookies.get("local_dashboard_session")
+    auth = json.loads(web_files["auth"].read_text(encoding="utf-8"))
+    auth["password_hash"] = "ff" * 32
+    web_files["auth"].write_text(json.dumps(auth), encoding="utf-8")
+    replacement, _ = client(web_files)
+    replacement.cookies.set("local_dashboard_session", token)
+    assert replacement.get("/api/session").status_code == 401
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
 
 
 def test_login_read_logout_and_session_invalidation(web_files):

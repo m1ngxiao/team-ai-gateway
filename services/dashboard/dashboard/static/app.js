@@ -138,6 +138,8 @@ let selectedLayerFilter = "all";
 let onlySelectedMemberFailures = false;
 let liveTimer = null;
 let refreshTimer = null;
+let dashboardRequestGeneration = null;
+let liveRequestGeneration = null;
 let pendingSpeedtest = false;
 
 /* ---------- Safe DOM & Format Helpers ---------- */
@@ -1544,7 +1546,7 @@ function renderActiveView() {
   }
 }
 
-function updateLiveUI() {
+function updateLiveUI({ redraw = true } = {}) {
   const summary = byId("live-summary");
   const dot = byId("live-dot");
   if (!liveState || !liveState.available) {
@@ -1555,8 +1557,8 @@ function updateLiveUI() {
   const cap = Math.max(5, ((snapshot?.accounts || []).length || 3) * 5);
   summary.textContent = `实时总并发 ${liveState.total} / ${cap}`;
   dot.setAttribute("class", liveState.total >= cap - 2 ? "live-dot is-busy" : "live-dot");
-  if (activeView === "overview") renderPoolCabin();
-  if (activeView === "accounts") renderAccountsView();
+  if (redraw && activeView === "overview") renderPoolCabin();
+  if (redraw && activeView === "accounts") renderAccountsView();
 }
 
 function applySnapshotResponse(payload) {
@@ -1571,39 +1573,64 @@ function applySnapshotResponse(payload) {
   }
   syncMemberSelectors();
   renderActiveView();
+  if (liveState) updateLiveUI({ redraw: false });
 }
 
-async function loadDashboard() {
+async function loadDashboard(bootstrap = false) {
   const gen = authGeneration;
+  if ((!bootstrap && !csrfToken) || dashboardRequestGeneration === gen) return;
+  dashboardRequestGeneration = gen;
   try {
-    const res = await fetch("/api/dashboard", { credentials: "same-origin", cache: "no-store" });
-    if (gen !== authGeneration || !csrfToken) return;
+    const options = { credentials: "same-origin", cache: "no-store" };
+    if (bootstrap) options.headers = { "X-Dashboard-Bootstrap": "1" };
+    const res = await fetch("/api/dashboard", options);
+    if (gen !== authGeneration) return;
     if (res.status === 401) {
       showLogin();
       return;
+    }
+    if (bootstrap) {
+      const csrf = res.headers.get("X-CSRF-Token");
+      if (!csrf) {
+        showLogin();
+        return;
+      }
+      showApp(csrf, { fetchSnapshot: false });
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const payload = await res.json();
     if (gen !== authGeneration || !csrfToken) return;
     applySnapshotResponse(payload);
-  } catch (err) {
+  } catch {
     if (gen !== authGeneration) return;
+    if (bootstrap && !csrfToken) {
+      showLogin();
+      return;
+    }
     const pill = byId("freshness-pill");
     if (pill) pill.textContent = "拉取失败";
+  } finally {
+    if (dashboardRequestGeneration === gen) dashboardRequestGeneration = null;
   }
 }
 
 async function loadLive() {
   const gen = authGeneration;
-  if (!csrfToken) return;
+  if (!csrfToken || liveRequestGeneration === gen) return;
+  liveRequestGeneration = gen;
   try {
     const res = await fetch("/api/live", { credentials: "same-origin", cache: "no-store" });
+    if (gen !== authGeneration || !csrfToken || !res.ok) return;
+    const next = await res.json();
     if (gen !== authGeneration || !csrfToken) return;
-    if (!res.ok) return;
-    liveState = await res.json();
-    updateLiveUI();
+    const changed = !liveState || next.available !== liveState.available || next.total !== liveState.total ||
+      JSON.stringify(next.accounts) !== JSON.stringify(liveState.accounts);
+    liveState = next;
+    if (changed) updateLiveUI();
   } catch {
-    // Keep last state silently
+    // Keep the last known state.
+  } finally {
+    if (liveRequestGeneration === gen) liveRequestGeneration = null;
   }
 }
 
@@ -1622,13 +1649,13 @@ function stopPolling() {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
 }
 
-function showApp(csrf) {
+function showApp(csrf, { fetchSnapshot = true } = {}) {
   csrfToken = csrf;
   byId("login-panel").hidden = true;
   byId("app-shell").hidden = false;
   const hashView = (location.hash || "").replace(/^#/, "");
   setView(VALID_VIEWS.has(hashView) ? hashView : "overview", { pushHash: false });
-  loadDashboard();
+  if (fetchSnapshot) loadDashboard();
   loadLive();
   startPolling();
 }
@@ -1700,16 +1727,25 @@ async function handleLogin(ev) {
 
 async function handleLogout() {
   const token = csrfToken;
-  showLogin();
-  if (!token) return;
+  if (!token) {
+    showLogin();
+    return;
+  }
+  const gen = authGeneration;
+  const btn = byId("logout-button");
+  btn.disabled = true;
   try {
-    await fetch("/api/logout", {
+    const res = await fetch("/api/logout", {
       method: "POST",
       credentials: "same-origin",
       headers: { "X-CSRF-Token": token },
     });
+    if (!res.ok && res.status !== 401) throw new Error(`HTTP ${res.status}`);
+    if (gen === authGeneration) showLogin();
   } catch {
-    // Session cleared locally regardless.
+    if (gen === authGeneration) byId("freshness-pill").textContent = "退出失败，请重试";
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -2022,17 +2058,7 @@ async function bootstrap() {
     if (VALID_VIEWS.has(hashView)) setView(hashView, { pushHash: false });
   });
 
-  try {
-    const res = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" });
-    if (res.ok) {
-      const body = await res.json();
-      showApp(body.csrf);
-      return;
-    }
-  } catch {
-    // Fall back cleanly to login screen
-  }
-  showLogin();
+  await loadDashboard(true);
 }
 
 if (typeof document !== "undefined" && !globalThis.__DASHBOARD_TEST__) {

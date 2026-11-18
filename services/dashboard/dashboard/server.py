@@ -6,15 +6,17 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from urllib import request as urlrequest
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 
 from .models import Snapshot
 from .security import Authentication
@@ -24,9 +26,55 @@ STATIC = Path(__file__).with_name("static")
 MAX_BODY = 2048
 MAX_SNAPSHOT = 4 * 1024 * 1024
 MAX_SPEED_BODY = 8192
+ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 DEFAULT_SPEEDTEST_URL = "http://10.10.2.10:48760/v1/responses"
 GATEWAY_METRICS_URL = os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", "http://10.10.2.10:48760/metrics")
 _ACCOUNT_INFLIGHT_RE = re.compile(r'^codexmanager_gateway_account_inflight\{account_id="([^"]+)"\}\s+(\d+)')
+
+
+class SnapshotCache:
+    """Reuse the validated JSON until the collector replaces the file."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.version = None
+        self.data = None
+
+    @staticmethod
+    def _version(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def read(self) -> tuple[int, bytes]:
+        with self.lock:
+            version = self._version(self.path.stat())
+            if version != self.version:
+                with self.path.open("rb") as handle:
+                    version = self._version(os.fstat(handle.fileno()))
+                    raw = handle.read(MAX_SNAPSHOT + 1)
+                if len(raw) > MAX_SNAPSHOT:
+                    raise ValueError("snapshot too large")
+                snapshot = Snapshot.model_validate_json(raw)
+                self.data = snapshot.generated_at, snapshot.model_dump_json().encode()
+                self.version = version
+            return self.data
+
+
+class LiveInflightCache:
+    """Coalesce concurrent viewer polls into one gateway metrics scrape."""
+
+    def __init__(self, id_secret):
+        self.id_secret = id_secret
+        self.lock = threading.Lock()
+        self.until = 0.0
+        self.value = None
+
+    def read(self):
+        with self.lock:
+            if time.monotonic() >= self.until:
+                self.value = collect_live_inflight(self.id_secret)
+                self.until = time.monotonic() + 2
+            return self.value
 
 
 def _public_account_id(raw_id, secret):
@@ -175,9 +223,19 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
         r"[a-f0-9]{64}", config.get("password_hash", "")
     ):
         raise RuntimeError("Initialize a password hash before starting")
-    auth = Authentication(config["username"], config["salt"], config["password_hash"])
+    session_db = os.environ.get("DASHBOARD_SESSION_DB")
+    auth = Authentication(config["username"], config["salt"], config["password_hash"],
+                          session_path=Path(session_db) if session_db else None)
+    snapshots = SnapshotCache(snapshot_path)
+    live_inflight = LiveInflightCache(id_secret)
+    assets = {filename: hashlib.sha256((STATIC / filename).read_bytes()).hexdigest()[:16]
+              for filename in ("app.css", "app.js")}
+    index_html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for filename, version in assets.items():
+        index_html = index_html.replace(f'"/static/{filename}"', f'"/static/{version}/{filename}"')
     allowed_hosts = {urlsplit(origin).netloc.lower() for origin in origins}
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
     app.state.auth = auth
     app.state.id_secret = id_secret
     kdf_slots = asyncio.Semaphore(2)
@@ -214,8 +272,8 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
                     response = JSONResponse({"error": "https_required"}, status_code=400)
         if response is None:
             response = await call_next(request)
+        response.headers.setdefault("Cache-Control", "no-store")
         response.headers.update({
-            "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
             "X-Frame-Options": "DENY",
@@ -232,6 +290,15 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
             raise HTTPException(401, "login_required")
         return csrf
 
+    def write_cookie(request: Request, response: Response, token: str) -> None:
+        name = cookie_name(request)
+        response.set_cookie(name, token, httponly=True, secure=name.startswith("__Host-"),
+                            samesite="strict", max_age=auth.cookie_max_age, path="/")
+
+    def renew_cookie(request: Request, response: Response) -> None:
+        if auth.store is not None:
+            write_cookie(request, response, request.cookies[cookie_name(request)])
+
     def require_origin(request: Request) -> None:
         origin = request.headers.get("origin", "")
         if origin not in origins or urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
@@ -241,15 +308,21 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
     def health():
         return {"status": "ok"}
 
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     def index():
-        return FileResponse(STATIC / "index.html")
+        return HTMLResponse(index_html)
 
-    @app.get("/static/{filename}")
+    @app.api_route("/static/{filename}", methods=["GET", "HEAD"])
     def asset(filename: str):
-        if filename not in {"app.css", "app.js"}:
+        if filename not in assets:
             raise HTTPException(404)
         return FileResponse(STATIC / filename)
+
+    @app.api_route("/static/{version}/{filename}", methods=["GET", "HEAD"])
+    def versioned_asset(version: str, filename: str):
+        if assets.get(filename) != version:
+            raise HTTPException(404)
+        return FileResponse(STATIC / filename, headers={"Cache-Control": ASSET_CACHE_CONTROL})
 
     @app.post("/api/login")
     async def login(request: Request):
@@ -293,21 +366,20 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
             raise HTTPException(401, "invalid_credentials")
         token, csrf = auth.issue(request.headers["host"].lower())
         response = JSONResponse({"csrf": csrf})
-        secure = f"https://{request.headers['host'].lower()}" in origins
-        response.set_cookie(cookie_name(request), token, httponly=True, secure=secure,
-                            samesite="strict", max_age=auth.ttl, path="/")
+        write_cookie(request, response, token)
         LOG.info("login_accepted")
         return response
 
     @app.get("/api/session")
     def session_info(request: Request):
-        return {"csrf": session(request), "role": "viewer"}
+        response = JSONResponse({"csrf": session(request), "role": "viewer"})
+        renew_cookie(request, response)
+        return response
 
     @app.post("/api/logout")
     def logout(request: Request):
         require_origin(request)
         csrf = session(request)
-        import hmac
         if not hmac.compare_digest(request.headers.get("x-csrf-token", "").encode(), csrf.encode()):
             raise HTTPException(403, "csrf_invalid")
         auth.revoke(request.cookies.get(cookie_name(request)))
@@ -359,26 +431,32 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
     @app.get("/api/live")
     def live(request: Request):
         session(request)
-        return collect_live_inflight(app.state.id_secret)
+        return live_inflight.read()
 
     @app.get("/api/dashboard")
     def dashboard(request: Request):
-        session(request)
+        csrf = session(request)
         try:
-            with snapshot_path.open("rb") as handle:
-                raw = handle.read(MAX_SNAPSHOT + 1)
-            if len(raw) > MAX_SNAPSHOT:
-                raise ValueError("snapshot too large")
-            data = Snapshot.model_validate_json(raw)
-            age = int(time.time()) - data.generated_at
+            generated_at, data_json = snapshots.read()
+            age = int(time.time()) - generated_at
             if age < -120:
                 raise ValueError("future snapshot")
         except (OSError, ValueError, ValidationError):
-            # Never expose parser/validation errors: they can contain the offending secret.
+            # Validation errors can contain the offending data.
             LOG.warning("snapshot_unavailable")
-            raise HTTPException(503, "snapshot_unavailable") from None
-        if age > 86400:
-            raise HTTPException(503, "snapshot_expired")
-        return {"data": data.model_dump(), "stale": age > 180, "age_seconds": max(age, 0)}
+            response = JSONResponse({"detail": "snapshot_unavailable"}, status_code=503)
+        else:
+            if age > 86400:
+                response = JSONResponse({"detail": "snapshot_expired"}, status_code=503)
+            else:
+                stale = "true" if age > 180 else "false"
+                suffix = f',"stale":{stale},"age_seconds":{max(age, 0)}}}'.encode()
+                response = Response(b'{"data":' + data_json + suffix, media_type="application/json")
+
+        if request.headers.get("x-dashboard-bootstrap") == "1":
+            # Keep the CSRF secret out of the compressed data body.
+            response.headers["X-CSRF-Token"] = csrf
+        renew_cookie(request, response)
+        return response
 
     return app
