@@ -21,7 +21,7 @@ def login(c, origin, files):
     return c.post("/api/login", json={"username": "team", "password": files["password"]}, headers={"Origin": origin})
 
 
-@pytest.mark.parametrize("path", ["/api/dashboard", "/api/session", "/snapshot.json", "/data/snapshot.json",
+@pytest.mark.parametrize("path", ["/api/dashboard", "/api/dashboard/bootstrap", "/api/session", "/snapshot.json", "/data/snapshot.json",
                                     "/private/auth.json", "/static/../private/auth.json", "/api/rpc", "/openapi.json", "/docs"])
 def test_anonymous_cannot_read_data(web_files, sample, path):
     c, origin = client(web_files)
@@ -51,20 +51,24 @@ def test_only_fingerprinted_public_assets_are_immutable(web_files):
         assert invalid.status_code == 404 and invalid.headers["cache-control"] == "no-store"
 
 
-def test_dashboard_bootstrap_authenticates_and_keeps_csrf_out_of_body(web_files):
+@pytest.mark.parametrize("path, headers", [
+    ("/api/dashboard/bootstrap", {}),
+    ("/api/dashboard", {"X-Dashboard-Bootstrap": "1"}),
+])
+def test_dashboard_bootstrap_authenticates_and_keeps_csrf_out_of_body(web_files, path, headers):
     c, origin = client(web_files)
-    options = {"X-Dashboard-Bootstrap": "1", "Accept-Encoding": "gzip"}
-    rejected = c.get("/api/dashboard", headers=options)
+    options = {**headers, "Accept-Encoding": "gzip"}
+    rejected = c.get(path, headers=options)
     assert rejected.status_code == 401 and "x-csrf-token" not in rejected.headers
     csrf = login(c, origin, web_files).json()["csrf"]
-    response = c.get("/api/dashboard", headers=options)
+    response = c.get(path, headers=options)
     assert response.status_code == 200
     assert response.headers["x-csrf-token"] == csrf
     assert response.headers["content-encoding"] == "gzip"
     assert response.headers["cache-control"] == "no-store" and csrf not in response.text
     assert "x-csrf-token" not in c.get("/api/dashboard").headers
     web_files["snapshot"].unlink()
-    failed = c.get("/api/dashboard", headers=options)
+    failed = c.get(path, headers=options)
     assert failed.status_code == 503 and failed.headers["x-csrf-token"] == csrf
 
 

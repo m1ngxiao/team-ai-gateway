@@ -433,8 +433,7 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
         session(request)
         return live_inflight.read()
 
-    @app.get("/api/dashboard")
-    def dashboard(request: Request):
+    def dashboard_response(request: Request, *, bootstrap: bool):
         csrf = session(request)
         try:
             generated_at, data_json = snapshots.read()
@@ -453,10 +452,19 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
                 suffix = f',"stale":{stale},"age_seconds":{max(age, 0)}}}'.encode()
                 response = Response(b'{"data":' + data_json + suffix, media_type="application/json")
 
-        if request.headers.get("x-dashboard-bootstrap") == "1":
+        if bootstrap:
             # Keep the CSRF secret out of the compressed data body.
             response.headers["X-CSRF-Token"] = csrf
         renew_cookie(request, response)
         return response
+
+    @app.get("/api/dashboard/bootstrap")
+    def dashboard_bootstrap(request: Request):
+        return dashboard_response(request, bootstrap=True)
+
+    @app.get("/api/dashboard")
+    def dashboard(request: Request):
+        # Support viewers who have the app open across a deployment.
+        return dashboard_response(request, bootstrap=request.headers.get("x-dashboard-bootstrap") == "1")
 
     return app

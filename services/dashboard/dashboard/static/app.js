@@ -1581,9 +1581,10 @@ async function loadDashboard(bootstrap = false) {
   if ((!bootstrap && !csrfToken) || dashboardRequestGeneration === gen) return;
   dashboardRequestGeneration = gen;
   try {
-    const options = { credentials: "same-origin", cache: "no-store" };
-    if (bootstrap) options.headers = { "X-Dashboard-Bootstrap": "1" };
-    const res = await fetch("/api/dashboard", options);
+    // Match the preload's credential mode. The bootstrap response itself is no-store.
+    const res = bootstrap
+      ? await fetch("/api/dashboard/bootstrap", { credentials: "include" })
+      : await fetch("/api/dashboard", { credentials: "same-origin", cache: "no-store" });
     if (gen !== authGeneration) return;
     if (res.status === 401) {
       showLogin();

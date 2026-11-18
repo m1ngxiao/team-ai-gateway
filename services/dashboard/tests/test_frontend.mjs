@@ -334,8 +334,9 @@ test("returning viewer loads session and first snapshot in one request", async (
   const paths = [];
   const { context, elements } = setup(async (path, options) => {
     paths.push(path);
-    if (path === "/api/dashboard") {
-      assert.equal(options.headers["X-Dashboard-Bootstrap"], "1");
+    if (path === "/api/dashboard/bootstrap") {
+      assert.deepEqual(Object.keys(options), ["credentials"]);
+      assert.equal(options.credentials, "include");
       return {
         ok: true,
         status: 200,
@@ -347,7 +348,8 @@ test("returning viewer loads session and first snapshot in one request", async (
     return { ok: true, json: async () => ({ total: 0, accounts: {}, available: true }) };
   });
   await vm.runInContext("bootstrap()", context);
-  assert.deepEqual(paths, ["/api/dashboard", "/api/live"]);
+  assert.match(html, /<link rel="preload" href="\/api\/dashboard\/bootstrap" as="fetch" crossorigin="use-credentials">/);
+  assert.deepEqual(paths, ["/api/dashboard/bootstrap", "/api/live"]);
   assert.equal(elements.get("app-shell").hidden, false);
   assert.equal(elements.get("login-panel").hidden, true);
   assert.match(elements.get("freshness-pill").textContent, /5s/);
@@ -391,7 +393,7 @@ test("groups preserve zero-use groups, model catalog stays literal text, and nul
 
 test("terminal quota modal opens from topbar & personal cabin and toggles origin cleanly", async () => {
   const { context, elements } = setup((path) => {
-    if (path === "/api/dashboard") return Promise.resolve({ ok: false, status: 401 });
+    if (path === "/api/dashboard/bootstrap") return Promise.resolve({ ok: false, status: 401 });
     return Promise.resolve({ ok: true, json: async () => ({}) });
   });
   await vm.runInContext("bootstrap()", context);
