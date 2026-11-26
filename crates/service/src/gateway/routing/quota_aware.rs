@@ -150,9 +150,10 @@ pub(crate) fn rank_candidates(
         .map(|(_, inflight, _)| *inflight as f64)
         .fold(0.0_f64, f64::max);
 
-    raw_scores
-        .into_iter()
-        .map(|(metrics, inflight, health)| {
+    candidates
+        .iter()
+        .zip(raw_scores)
+        .map(|((account, _), (metrics, inflight, health))| {
             let remaining = metrics
                 .remaining_percent
                 .unwrap_or(UNKNOWN_REMAINING_PERCENT)
@@ -162,12 +163,20 @@ pub(crate) fn rank_candidates(
             let binding_fairness = inverse_ratio(metrics.active_bindings as f64, max_bindings);
             let inflight_fairness = inverse_ratio(inflight as f64, max_inflight);
             let health_score = (health / ROUTE_HEALTH_MAX).clamp(0.0, 1.0);
+            let health_deficit = ((100.0 - health).max(0.0) / 100.0).clamp(0.0, 1.0);
+            let quarantine_penalty = if super::dynamic_pool::is_account_quarantined(account.id.as_str()) {
+                0.40
+            } else {
+                0.0
+            };
+            let overload_penalty = health_deficit + quarantine_penalty;
             QuotaAwareCandidateScore {
                 score: remaining * REMAINING_WEIGHT
                     + recent_fairness * RECENT_TOKENS_WEIGHT
                     + binding_fairness * ACTIVE_BINDINGS_WEIGHT
                     + inflight_fairness * INFLIGHT_WEIGHT
-                    + health_score * ROUTE_HEALTH_WEIGHT,
+                    + health_score * ROUTE_HEALTH_WEIGHT
+                    - overload_penalty,
                 remaining_percent: metrics.remaining_percent,
             }
         })
@@ -205,19 +214,48 @@ pub(crate) fn order_candidates(
     true
 }
 
+fn is_candidate_healthy_for_rebalance(account_id: &str) -> bool {
+    super::route_quality::route_health_score(account_id) >= 90
+        && !super::dynamic_pool::is_account_quarantined(account_id)
+        && !super::is_account_in_cooldown(account_id)
+}
+
 pub(crate) fn rebalance_target(
     candidates: &[(Account, Token)],
     binding: &ConversationBinding,
     snapshot: &QuotaAwareSnapshot,
     now: i64,
 ) -> Option<usize> {
-    if candidates.len() <= 1 || now.saturating_sub(binding.last_used_at) < rebalance_idle_secs() {
+    if candidates.len() <= 1 {
         return None;
     }
     let scores = rank_candidates(candidates, snapshot);
     let bound_index = candidates
         .iter()
         .position(|(account, _)| account.id == binding.account_id)?;
+    let bound_health = super::route_quality::route_health_score(binding.account_id.as_str());
+    let bound_degraded = bound_health < 70
+        || super::dynamic_pool::is_account_quarantined(binding.account_id.as_str())
+        || super::is_account_in_cooldown(binding.account_id.as_str());
+    if bound_degraded {
+        return scores
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                *index != bound_index
+                    && is_candidate_healthy_for_rebalance(candidates[*index].0.id.as_str())
+            })
+            .max_by(|(left_idx, left_score), (right_idx, right_score)| {
+                left_score
+                    .score
+                    .total_cmp(&right_score.score)
+                    .then_with(|| right_idx.cmp(left_idx))
+            })
+            .map(|(index, _)| index);
+    }
+    if now.saturating_sub(binding.last_used_at) < rebalance_idle_secs() {
+        return None;
+    }
     let bound = scores.get(bound_index)?;
     let (best_index, best) = scores.iter().enumerate().fold(
         None,

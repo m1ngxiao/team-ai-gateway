@@ -240,3 +240,60 @@ fn quota_aware_snapshot_treats_elapsed_usage_windows_as_reset() {
         Some(20.0)
     );
 }
+
+#[test]
+fn quota_aware_order_penalizes_degraded_account_even_with_higher_quota_and_zero_tokens() {
+    let _guard = crate::test_env_guard();
+    super::super::route_quality::clear_route_quality_for_tests();
+    let sick = "quota-sick-account";
+    let healthy = "quota-healthy-busy";
+    super::super::route_quality::record_route_quality(sick, 200);
+    super::super::route_quality::record_route_overload(sick);
+    super::super::route_quality::record_route_quality(healthy, 200);
+
+    let mut candidates = sample_candidates(&[sick, healthy]);
+    let snapshot = QuotaAwareSnapshot::new([
+        (sick.to_string(), metrics(99.0, 0)),
+        (healthy.to_string(), metrics(85.0, 1_000_000)),
+    ]);
+
+    assert!(order_candidates(candidates.as_mut_slice(), &snapshot));
+    assert_eq!(candidates[0].0.id, healthy);
+    assert_eq!(candidates[1].0.id, sick);
+}
+
+#[test]
+fn quota_aware_rebalance_immediately_escapes_degraded_bound_account() {
+    let _guard = crate::test_env_guard();
+    super::super::route_quality::clear_route_quality_for_tests();
+    let now = now_ts();
+    let sick = "quota-rebalance-sick";
+    let healthy = "quota-rebalance-healthy";
+    super::super::route_quality::record_route_quality(sick, 200);
+    super::super::route_quality::record_route_overload(sick);
+    super::super::route_quality::record_route_quality(healthy, 200);
+
+    let candidates = sample_candidates(&[sick, healthy]);
+    let snapshot = QuotaAwareSnapshot::new([
+        (sick.to_string(), metrics(95.0, 0)),
+        (healthy.to_string(), metrics(80.0, 500_000)),
+    ]);
+    let binding = ConversationBinding {
+        platform_key_hash: "quota-key".to_string(),
+        conversation_id: "quota-active-conv".to_string(),
+        account_id: sick.to_string(),
+        thread_epoch: 1,
+        thread_anchor: "quota-thread".to_string(),
+        status: "active".to_string(),
+        last_model: None,
+        last_switch_reason: None,
+        created_at: now.saturating_sub(30),
+        updated_at: now.saturating_sub(30),
+        last_used_at: now.saturating_sub(30),
+    };
+
+    assert_eq!(
+        rebalance_target(candidates.as_slice(), &binding, &snapshot, now),
+        Some(1)
+    );
+}

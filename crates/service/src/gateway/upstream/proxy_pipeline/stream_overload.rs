@@ -58,26 +58,28 @@ pub(super) fn is_structured_overload(value: &Value, event_type: &str) -> bool {
 }
 
 fn empty_array_or_absent(value: Option<&Value>) -> bool {
-    value.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    value.is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
 }
 
 fn empty_string_or_absent(value: Option<&Value>) -> bool {
-    value.is_none_or(|value| value.as_str().is_none_or(|text| text.is_empty()))
+    value.is_none_or(|value| value.is_null() || value.as_str().is_some_and(str::is_empty))
 }
 
-/// True for `[]`, missing arrays, and arrays whose entries carry no text.
-/// The upstream often emits placeholder parts with `{"type":"summary_text",
-/// "text":""}` before a capacity failure; those are metadata, not output.
+/// True for `null`, `[]`, missing arrays, and arrays whose entries carry no text.
+/// The upstream often emits `"content": null` or placeholder parts with
+/// `{"type":"summary_text","text":""}` before a capacity failure; those are
+/// metadata, not output.
 fn empty_text_parts(value: Option<&Value>) -> bool {
     value.is_none_or(|value| {
-        value.as_array().is_some_and(|items| {
-            items.iter().all(|item| {
-                item.as_object().is_some_and(|object| {
-                    empty_string_or_absent(object.get("text"))
-                        && empty_array_or_absent(object.get("annotations"))
+        value.is_null()
+            || value.as_array().is_some_and(|items| {
+                items.iter().all(|item| {
+                    item.as_object().is_some_and(|object| {
+                        empty_string_or_absent(object.get("text"))
+                            && empty_array_or_absent(object.get("annotations"))
+                    })
                 })
             })
-        })
     })
 }
 
@@ -116,14 +118,18 @@ pub(super) fn is_retry_safe_metadata(event_type: &str, value: Option<&Value>) ->
         "response.created" | "response.in_progress" | "response.queued" | "ping" => {
             content_free_output(value.pointer("/response/output"))
         }
-        "response.output_item.added" => value
+        "codex.rate_limits" | "keepalive" => true,
+        "response.output_item.added" | "response.output_item.done" => value
             .pointer("/item")
             .is_some_and(content_free_output_item),
-        "response.content_part.added" | "response.reasoning_summary_part.added" => {
+        "response.content_part.added"
+        | "response.content_part.done"
+        | "response.reasoning_summary_part.added"
+        | "response.reasoning_summary_part.done" => {
             matches!(
                 value.pointer("/part/type").and_then(Value::as_str),
                 Some("output_text" | "summary_text" | "reasoning_text")
-            ) && value.pointer("/part/text").and_then(Value::as_str) == Some("")
+            ) && empty_string_or_absent(value.pointer("/part/text"))
                 && empty_array_or_absent(value.pointer("/part/annotations"))
         }
         "response.output_text.delta"
@@ -132,6 +138,9 @@ pub(super) fn is_retry_safe_metadata(event_type: &str, value: Option<&Value>) ->
         | "response.function_call_arguments.delta"
         | "response.custom_tool_call_input.delta"
         | "response.refusal.delta" => empty_string_or_absent(value.get("delta")),
+        "response.output_text.done"
+        | "response.reasoning_summary_text.done"
+        | "response.reasoning_text.done" => empty_string_or_absent(value.get("text")),
         _ => false,
     }
 }
@@ -143,7 +152,13 @@ pub(super) fn is_content_boundary(event_type: &str, value: Option<&Value>) -> bo
             | "response.in_progress"
             | "response.queued"
             | "response.output_item.added"
+            | "response.output_item.done"
             | "response.content_part.added"
+            | "response.content_part.done"
             | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.output_text.done"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done"
     ) && !is_retry_safe_metadata(event_type, value)
 }

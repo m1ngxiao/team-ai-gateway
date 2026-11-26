@@ -40,6 +40,7 @@ enum WireFormat {
 #[derive(Debug)]
 struct ObserverState {
     health: SemanticHealth,
+    preflight_commit_reason: Option<String>,
     format: WireFormat,
     pending: Vec<u8>,
     oversized: bool,
@@ -56,6 +57,7 @@ impl HealthObserver {
     pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(ObserverState {
             health: SemanticHealth::default(),
+            preflight_commit_reason: None,
             format: WireFormat::Unknown,
             pending: Vec::new(),
             oversized: false,
@@ -68,6 +70,21 @@ impl HealthObserver {
 
     pub(crate) fn snapshot(&self) -> SemanticHealth {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).health
+    }
+
+    pub(crate) fn set_preflight_commit_reason(&self, reason: impl Into<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preflight_commit_reason = Some(reason.into());
+    }
+
+    pub(crate) fn preflight_commit_reason(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preflight_commit_reason
+            .clone()
     }
 
     pub(crate) fn feed(&self, bytes: &[u8]) {

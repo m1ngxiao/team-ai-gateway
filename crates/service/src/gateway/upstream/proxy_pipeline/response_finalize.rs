@@ -420,9 +420,13 @@ pub(super) fn finalize_upstream_response(
         } else if status_code < 400 && health.completed && !health.failed {
             permit.record_success();
         }
-        log::info!("event=gateway_dynamic_account_terminal trace_id={} account_id={} model={} overloaded={} completed={} failed={} delivered={} health_bytes={} health_values={} health_frames={} health_format={} health_header_sse={} health_header_kind={}",
+        let preflight_stop = health_observer
+            .as_ref()
+            .and_then(|observer| observer.preflight_commit_reason())
+            .unwrap_or_else(|| "-".to_string());
+        log::info!("event=gateway_dynamic_account_terminal trace_id={} account_id={} model={} overloaded={} completed={} failed={} delivered={} health_bytes={} health_values={} health_frames={} health_format={} health_header_sse={} health_header_kind={} preflight_stop={}",
             trace_id, account_id, model_for_log.unwrap_or("unknown"), health.overloaded, health.completed, health.failed, status_for_binding < 400,
-            health.bytes_seen, health.parsed_values, health.parsed_frames, health.format, health_header_sse, health_header_kind);
+            health.bytes_seen, health.parsed_values, health.parsed_frames, health.format, health_header_sse, health_header_kind, preflight_stop);
     }
     if should_mark_stream_network_failure(
         upstream_stream_failed,

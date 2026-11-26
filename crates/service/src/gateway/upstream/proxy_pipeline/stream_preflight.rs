@@ -13,9 +13,20 @@ mod stream_overload;
 // ceiling so the terminal overload can still be classified before commit.
 // The 10-second wall clock remains the primary bound for slow first tokens.
 const STREAM_PREFLIGHT_MAX_BYTES: usize = 1024 * 1024;
-// Keep response headers below the default 15-second SSE keepalive window. A longer
-// transparent failover window requires moving candidate coordination into the body.
-const STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_ENV: &str =
+    "CODEXMANAGER_STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_MS";
+const DEFAULT_STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_MS: u64 = 20_000;
+const STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT: Duration =
+    Duration::from_millis(DEFAULT_STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_MS);
+
+fn configured_preflight_wall_clock_timeout() -> Duration {
+    let millis = std::env::var(STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(1_000, 60_000))
+        .unwrap_or(DEFAULT_STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_MS);
+    Duration::from_millis(millis)
+}
 const USAGE_LIMIT_NOTICE_PREFIXES: [&str; 6] = [
     "you've hit your usage limit",
     "you have hit your usage limit",
@@ -284,14 +295,14 @@ fn classify_preflight_prefix(
     include_incomplete_frame: bool,
     allow_overload_failover: bool,
     sniff_framing: bool,
-) -> PrefixDecision {
+) -> (PrefixDecision, Option<String>) {
     if !sniff_framing {
-        return classify_prefix(prefix, include_incomplete_frame, allow_overload_failover);
+        return classify_prefix_with_reason(prefix, include_incomplete_frame, allow_overload_failover);
     }
     match sniff_sse_framing(prefix) {
-        SniffedFraming::NeedMore => PrefixDecision::NeedMore,
-        SniffedFraming::Other => PrefixDecision::Deliver,
-        SniffedFraming::Sse(start) => classify_prefix(
+        SniffedFraming::NeedMore => (PrefixDecision::NeedMore, None),
+        SniffedFraming::Other => (PrefixDecision::Deliver, Some("sniff_other".to_string())),
+        SniffedFraming::Sse(start) => classify_prefix_with_reason(
             &prefix[start..],
             include_incomplete_frame,
             allow_overload_failover,
@@ -299,15 +310,24 @@ fn classify_preflight_prefix(
     }
 }
 
+#[cfg(test)]
 fn classify_prefix(
     prefix: &[u8],
     include_incomplete_frame: bool,
     allow_overload_failover: bool,
 ) -> PrefixDecision {
+    classify_prefix_with_reason(prefix, include_incomplete_frame, allow_overload_failover).0
+}
+
+fn classify_prefix_with_reason(
+    prefix: &[u8],
+    include_incomplete_frame: bool,
+    allow_overload_failover: bool,
+) -> (PrefixDecision, Option<String>) {
     let (frames, has_incomplete_trailing_frame) =
         normalized_frames(prefix, include_incomplete_frame);
     if frames.is_empty() {
-        return PrefixDecision::NeedMore;
+        return (PrefixDecision::NeedMore, None);
     }
 
     let frame_count = frames.len();
@@ -319,9 +339,10 @@ fn classify_prefix(
             continue;
         };
         if data.trim() == "[DONE]" {
-            return pending_usage_notice
-                .map(PrefixDecision::RetryUsageNotice)
-                .unwrap_or(PrefixDecision::Deliver);
+            return match pending_usage_notice {
+                Some(notice) => (PrefixDecision::RetryUsageNotice(notice), None),
+                None => (PrefixDecision::Deliver, Some("deliver_done".to_string())),
+            };
         }
 
         let parsed = serde_json::from_str::<Value>(data.as_str()).ok();
@@ -335,7 +356,7 @@ fn classify_prefix(
                 .first()
                 .is_some_and(|byte| matches!(*byte, b'{' | b'['))
         {
-            return PrefixDecision::NeedMore;
+            return (PrefixDecision::NeedMore, None);
         }
         let payload_event_type = parsed
             .as_ref()
@@ -344,13 +365,17 @@ fn classify_prefix(
             .map(str::to_string);
         let event_type = payload_event_type.clone().or(declared_event_type.clone());
 
-        // A retry must not consume tool starts or populated content disguised as
-        // an item/part-added event. Only genuinely empty metadata may be held.
         if event_type
             .as_deref()
             .is_some_and(|kind| stream_overload::is_content_boundary(kind, parsed.as_ref()))
         {
-            return PrefixDecision::Deliver;
+            return (
+                PrefixDecision::Deliver,
+                Some(format!(
+                    "deliver_boundary:{}",
+                    event_type.as_deref().unwrap_or("unknown")
+                )),
+            );
         }
 
         if allow_overload_failover
@@ -362,20 +387,20 @@ fn classify_prefix(
                 )
             })
         {
-            // The existing quota-notice recognizer can temporarily hold a text
-            // delta. That exception must not expand the new overload replay
-            // path to responses which have already produced any text.
             if !usage_notice_candidate.is_empty() {
-                return PrefixDecision::Deliver;
+                return (
+                    PrefixDecision::Deliver,
+                    Some("deliver:usage_notice_candidate".to_string()),
+                );
             }
-            return PrefixDecision::Overload;
+            return (PrefixDecision::Overload, None);
         }
 
         if let Some(message) = parsed
             .as_ref()
             .and_then(actionable_message_from_explicit_error)
         {
-            return PrefixDecision::Failover(message);
+            return (PrefixDecision::Failover(message), None);
         }
 
         let has_error_event = declared_event_type.as_deref().is_some_and(is_error_event)
@@ -386,7 +411,7 @@ fn classify_prefix(
                 None => is_actionable_gateway_error(data.as_str()).then(|| data.clone()),
             };
             if let Some(message) = message {
-                return PrefixDecision::Failover(message);
+                return (PrefixDecision::Failover(message), None);
             }
         }
 
@@ -415,25 +440,38 @@ fn classify_prefix(
             Some(event_type)
                 if pending_usage_notice.is_some() && is_usage_notice_terminal_event(event_type) =>
             {
-                return PrefixDecision::RetryUsageNotice(
-                    pending_usage_notice.expect("pending usage notice checked above"),
+                return (
+                    PrefixDecision::RetryUsageNotice(
+                        pending_usage_notice.expect("pending usage notice checked above"),
+                    ),
+                    None,
                 );
             }
             Some(event_type)
-                if pending_usage_notice.is_some() && is_usage_notice_followup_event(event_type) => {
+                if pending_usage_notice.is_some() && is_usage_notice_followup_event(event_type) =>
+            {
             }
-            // Any non-metadata event means the upstream has begun producing a real response.
-            // At that point retrying another account could duplicate visible output/tool work.
-            Some(_) | None => return PrefixDecision::Deliver,
+            Some(kind) => {
+                return (
+                    PrefixDecision::Deliver,
+                    Some(format!("deliver_event:{kind}")),
+                );
+            }
+            None => {
+                return (
+                    PrefixDecision::Deliver,
+                    Some("deliver_event:none".to_string()),
+                );
+            }
         }
     }
 
     if include_incomplete_frame {
         if let Some(message) = pending_usage_notice {
-            return PrefixDecision::RetryUsageNotice(message);
+            return (PrefixDecision::RetryUsageNotice(message), None);
         }
     }
-    PrefixDecision::NeedMore
+    (PrefixDecision::NeedMore, None)
 }
 
 pub(super) fn retry_after_for_health(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -484,15 +522,36 @@ pub(in super::super) fn preflight_stream_response_with_dynamic_failover(
     allow_overload_failover: bool,
     dynamic_selection: bool,
 ) -> StreamPreflightOutcome {
-    preflight_stream_response_with_dynamic_timeouts(
+    preflight_stream_response_with_observer(
+        response,
+        request_path,
+        upstream_is_stream,
+        has_more_candidates,
+        allow_overload_failover,
+        dynamic_selection,
+        None,
+    )
+}
+
+pub(in super::super) fn preflight_stream_response_with_observer(
+    response: GatewayUpstreamResponse,
+    request_path: &str,
+    upstream_is_stream: bool,
+    has_more_candidates: bool,
+    allow_overload_failover: bool,
+    dynamic_selection: bool,
+    health_observer: Option<&super::super::semantic_health::HealthObserver>,
+) -> StreamPreflightOutcome {
+    preflight_stream_response_with_dynamic_timeouts_and_observer(
         response,
         request_path,
         upstream_is_stream,
         has_more_candidates,
         crate::gateway::upstream_stream_timeout(),
-        Some(STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT),
+        Some(configured_preflight_wall_clock_timeout()),
         allow_overload_failover && (has_more_candidates || dynamic_selection),
         dynamic_selection,
+        health_observer,
     )
 }
 
@@ -546,6 +605,43 @@ fn preflight_stream_response_with_dynamic_timeouts(
     allow_overload_failover: bool,
     dynamic_selection: bool,
 ) -> StreamPreflightOutcome {
+    preflight_stream_response_with_dynamic_timeouts_and_observer(
+        response,
+        request_path,
+        upstream_is_stream,
+        has_more_candidates,
+        idle_timeout,
+        wall_clock_timeout,
+        allow_overload_failover,
+        dynamic_selection,
+        None,
+    )
+}
+
+fn record_commit_reason(
+    health_observer: Option<&super::super::semantic_health::HealthObserver>,
+    record_enabled: bool,
+    reason: impl Into<String>,
+) {
+    if record_enabled {
+        if let Some(observer) = health_observer {
+            observer.set_preflight_commit_reason(reason);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_stream_response_with_dynamic_timeouts_and_observer(
+    response: GatewayUpstreamResponse,
+    request_path: &str,
+    upstream_is_stream: bool,
+    has_more_candidates: bool,
+    idle_timeout: Option<Duration>,
+    wall_clock_timeout: Option<Duration>,
+    allow_overload_failover: bool,
+    dynamic_selection: bool,
+    health_observer: Option<&super::super::semantic_health::HealthObserver>,
+) -> StreamPreflightOutcome {
     let status_code = response.status().as_u16();
     if has_more_candidates && !(200..=299).contains(&status_code) {
         if should_prefetch_actionable_error_body(status_code) {
@@ -578,17 +674,28 @@ fn preflight_stream_response_with_dynamic_timeouts(
         || !request_path.starts_with("/v1/responses")
         || status_code >= 400
     {
+        record_commit_reason(health_observer, allow_overload_failover, "bypass_preflight");
         return StreamPreflightOutcome::Ready(response);
     }
 
     let retry_after = stream_overload::retry_after_delay(response.headers(), chrono::Utc::now());
-    let allow_overload_failover = allow_overload_failover
-        && retry_after
-            .as_ref()
-            .is_ok_and(|delay| delay.is_none_or(|delay| delay <= stream_overload::MAX_RETRY_AFTER));
+    let retry_after_ok = retry_after
+        .as_ref()
+        .is_ok_and(|delay| delay.is_none_or(|delay| delay <= stream_overload::MAX_RETRY_AFTER));
+    let requested_overload_failover = allow_overload_failover;
+    let allow_overload_failover = allow_overload_failover && retry_after_ok;
     let has_sse_header = is_sse_stream_response(&response);
     let sniff_framing = dynamic_selection && allow_overload_failover;
     if !has_sse_header && !sniff_framing {
+        record_commit_reason(
+            health_observer,
+            requested_overload_failover,
+            if !retry_after_ok {
+                "retry_after_exceeded"
+            } else {
+                "non_sse_header"
+            },
+        );
         return StreamPreflightOutcome::Ready(response);
     }
 
@@ -598,7 +705,7 @@ fn preflight_stream_response_with_dynamic_timeouts(
         wall_clock_timeout,
         |prefix| {
             !matches!(
-                classify_preflight_prefix(prefix, false, allow_overload_failover, sniff_framing),
+                classify_preflight_prefix(prefix, false, allow_overload_failover, sniff_framing).0,
                 PrefixDecision::NeedMore
             )
         },
@@ -609,22 +716,30 @@ fn preflight_stream_response_with_dynamic_timeouts(
             | GatewayStreamPrefetchTerminal::Error(_)
             | GatewayStreamPrefetchTerminal::Disconnected
     );
-    let decision = classify_preflight_prefix(
+    let (decision, deliver_reason) = classify_preflight_prefix(
         prefix.as_ref(),
         include_incomplete_frame,
         allow_overload_failover,
         sniff_framing,
     );
     if sniff_framing && !matches!(sniff_sse_framing(prefix.as_ref()), SniffedFraming::Sse(_)) {
+        record_commit_reason(health_observer, requested_overload_failover, "sniff_other");
         return StreamPreflightOutcome::Ready(response);
     }
-    // Missing/mislabelled content types previously committed immediately. The
-    // new compatibility path adds only proven safe capacity failover, never a
-    // new transport/quota retry for JSON, plain text, partial framing or EOF.
     if !has_sse_header && !matches!(decision, PrefixDecision::Overload) {
+        record_commit_reason(
+            health_observer,
+            requested_overload_failover,
+            deliver_reason.unwrap_or_else(|| "non_sse_not_overload".to_string()),
+        );
         return StreamPreflightOutcome::Ready(response);
     }
     if !has_more_candidates && !matches!(decision, PrefixDecision::Overload) {
+        record_commit_reason(
+            health_observer,
+            requested_overload_failover,
+            deliver_reason.unwrap_or_else(|| "no_more_candidates".to_string()),
+        );
         return StreamPreflightOutcome::Ready(response);
     }
     match decision {
@@ -633,23 +748,26 @@ fn preflight_stream_response_with_dynamic_timeouts(
             StreamPreflightOutcome::RetryUsageNotice(message)
         }
         PrefixDecision::Overload => StreamPreflightOutcome::OverloadFailover {
-            // Do not record arbitrary upstream error text as part of retry logs.
             message: "upstream model temporarily overloaded (code=server_is_overloaded)"
                 .to_string(),
             retry_after: retry_after.ok().flatten(),
             response,
         },
-        PrefixDecision::Deliver => StreamPreflightOutcome::Ready(response),
+        PrefixDecision::Deliver => {
+            record_commit_reason(
+                health_observer,
+                requested_overload_failover,
+                deliver_reason.unwrap_or_else(|| "deliver".to_string()),
+            );
+            StreamPreflightOutcome::Ready(response)
+        }
         PrefixDecision::NeedMore => match terminal {
             GatewayStreamPrefetchTerminal::Open => StreamPreflightOutcome::TransportFailover(
                 "upstream response stream preflight stopped before producing deliverable content"
                     .to_string(),
             ),
             GatewayStreamPrefetchTerminal::PrefixLimit => {
-                // Large response.created metadata can legitimately exceed the
-                // classification buffer (for example with a large tools list).
-                // Commit and replay it instead of exhausting every account with
-                // the same request-shaped prefix.
+                record_commit_reason(health_observer, requested_overload_failover, "prefix_limit");
                 StreamPreflightOutcome::Ready(response)
             }
             GatewayStreamPrefetchTerminal::IdleTimeout => {
@@ -659,9 +777,11 @@ fn preflight_stream_response_with_dynamic_timeouts(
                 )
             }
             GatewayStreamPrefetchTerminal::WallClockTimeout => {
-                // A normal response may have a slow first semantic event. Commit the
-                // buffered stream instead of treating the account as unhealthy and
-                // delaying downstream response headers for the full idle timeout.
+                record_commit_reason(
+                    health_observer,
+                    requested_overload_failover,
+                    "wall_clock_timeout",
+                );
                 StreamPreflightOutcome::Ready(response)
             }
             GatewayStreamPrefetchTerminal::Eof => StreamPreflightOutcome::TransportFailover(

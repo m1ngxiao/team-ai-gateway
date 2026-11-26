@@ -113,25 +113,28 @@ impl DynamicRequestPolicy {
                 .iter()
                 .map(|(a, _)| a.id.clone())
                 .collect::<Vec<_>>();
-            let selected = if ranked {
-                dynamic_pool::select_and_reserve_ranked(
-                    &self.pool,
-                    effective_model,
-                    &ids,
-                    attempted,
-                    max_inflight,
-                    true,
-                )
-            } else {
-                dynamic_pool::select_and_reserve(
-                    &self.pool,
-                    effective_model,
-                    &ids,
-                    attempted,
-                    max_inflight,
-                    true,
-                )
+            let select_with_probe = |allow_probe: bool| {
+                if ranked {
+                    dynamic_pool::select_and_reserve_ranked(
+                        &self.pool,
+                        effective_model,
+                        &ids,
+                        attempted,
+                        max_inflight,
+                        allow_probe,
+                    )
+                } else {
+                    dynamic_pool::select_and_reserve(
+                        &self.pool,
+                        effective_model,
+                        &ids,
+                        attempted,
+                        max_inflight,
+                        allow_probe,
+                    )
+                }
             };
+            let selected = select_with_probe(false).or_else(|| select_with_probe(true));
             let Some(permit) = selected else {
                 return Ok(None);
             };

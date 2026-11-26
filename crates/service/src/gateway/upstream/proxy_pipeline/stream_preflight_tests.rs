@@ -1347,3 +1347,60 @@ fn dynamic_sniff_does_not_restart_the_wall_clock_while_waiting_for_overload() {
         &[metadata.as_slice(), OVERLOAD_EVENT.as_bytes()].concat(),
     );
 }
+
+#[test]
+fn overload_preflight_handles_null_reasoning_content_and_five_frame_sequence() {
+    let item_with_nulls = r#"data: {"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning","summary":[],"content":null,"encrypted_content":null}}"#;
+    let body_single = format!("{item_with_nulls}\n\n{OVERLOAD_EVENT}");
+    assert_eq!(
+        super::classify_prefix(body_single.as_bytes(), false, true),
+        PrefixDecision::Overload
+    );
+
+    let failed_with_null_output = concat!(
+        "data: {\"type\":\"response.failed\",\"response\":{",
+        "\"output\":[{\"type\":\"reasoning\",\"summary\":[],\"content\":null,\"encrypted_content\":null}],",
+        "\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n"
+    );
+    assert_eq!(
+        super::classify_prefix(failed_with_null_output.as_bytes(), false, true),
+        PrefixDecision::Overload
+    );
+
+    let five_frames = format!(
+        "{}{}{}{}{}",
+        "data: {\"type\":\"response.created\",\"response\":{\"output\":[]}}\n\n",
+        "data: {\"type\":\"response.in_progress\",\"response\":{\"output\":[]}}\n\n",
+        format!("{item_with_nulls}\n\n"),
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+        OVERLOAD_EVENT
+    );
+    assert_eq!(
+        super::classify_prefix(five_frames.as_bytes(), false, true),
+        PrefixDecision::Overload
+    );
+
+    let empty_done = format!(
+        "data: {{\"type\":\"response.output_item.done\",\"item\":{{\"type\":\"reasoning\",\"summary\":[],\"content\":null}}}}\n\n{OVERLOAD_EVENT}"
+    );
+    assert_eq!(
+        super::classify_prefix(empty_done.as_bytes(), false, true),
+        PrefixDecision::Overload
+    );
+}
+
+#[test]
+fn overload_preflight_commits_non_empty_done_and_encrypted_reasoning() {
+    for payload in [
+        r#"{"type":"response.output_item.done","item":{"type":"reasoning","summary":[],"content":null,"encrypted_content":"enc"}}"#,
+        r#"{"type":"response.output_text.done","text":"partial answer"}"#,
+        r#"{"type":"response.reasoning_summary_part.done","part":{"type":"summary_text","text":"summary"}}"#,
+    ] {
+        let body = format!("data: {payload}\n\n{OVERLOAD_EVENT}");
+        assert_eq!(
+            super::classify_prefix(body.as_bytes(), false, true),
+            PrefixDecision::Deliver,
+            "content boundary: {payload}"
+        );
+    }
+}

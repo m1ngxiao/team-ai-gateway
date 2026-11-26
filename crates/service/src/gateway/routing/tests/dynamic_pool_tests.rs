@@ -305,13 +305,89 @@ fn repeated_probe_failures_back_off_with_jitter_and_respect_retry_after() {
         drop(probe);
         let until = open_until(&runtime, account, "m");
         assert!((base * 8 / 10..=base * 12 / 10).contains(&(until - now)));
-        clock.set(until);
+        // Space beyond ACCOUNT_OVERLOAD_WINDOW_MS so this test exercises model-level backoff.
+        clock.set(until.max(now + ACCOUNT_OVERLOAD_WINDOW_MS + 1_000));
     }
     let mut probe = reserve(&runtime, account, "m").unwrap();
     probe.record_overload(Some(Duration::from_secs(200)));
     drop(probe);
     assert_eq!(open_until(&runtime, account, "m") - clock.millis(), 200_000);
 }
+
+#[test]
+fn cross_model_overloads_quarantine_entire_account_and_recover_after_stable_successes() {
+    let (runtime, clock) = fixture();
+    let account = "dynamic-quarantine-cross-model";
+    let mut p1 = reserve(&runtime, account, "model-a").unwrap();
+    p1.record_overload(None);
+    drop(p1);
+    assert!(!runtime.is_account_quarantined(account));
+
+    let mut p2 = reserve(&runtime, account, "model-b").unwrap();
+    p2.record_overload(None);
+    drop(p2);
+    assert!(runtime.is_account_quarantined(account));
+    // Blocked across ALL models (including an unseen model-c) during quarantine.
+    assert!(reserve(&runtime, account, "model-c").is_none());
+
+    let q_until = runtime
+        .state
+        .lock()
+        .unwrap()
+        .account_overloads
+        .get(account)
+        .unwrap()
+        .quarantine_until;
+    let delta = q_until - clock.millis();
+    assert!((180_000 * 8 / 10..=180_000 * 12 / 10).contains(&delta));
+
+    // When quarantine expires, allow_probe=false skips it; allow_probe=true admits 1 probe.
+    clock.set(q_until);
+    assert!(runtime
+        .select("p", "model-c", &[account.to_string()], &[], 0, false)
+        .is_none());
+    let mut probe = reserve(&runtime, account, "model-c").unwrap();
+    assert!(reserve(&runtime, account, "model-d").is_none());
+    probe.record_success();
+    drop(probe);
+
+    for _ in 0..2 {
+        let mut s = reserve(&runtime, account, "model-c").unwrap();
+        s.record_success();
+    }
+    assert!(!runtime.is_account_quarantined(account));
+}
+
+#[test]
+fn same_model_three_overloads_quarantine_account_and_escalate_on_probe_failure() {
+    let (runtime, clock) = fixture();
+    let account = "dynamic-quarantine-same-model";
+    for base in [180_000u64, 300_000, 600_000] {
+        if base == 180_000 {
+            for _ in 0..2 {
+                let mut p = reserve(&runtime, account, "m").unwrap();
+                p.record_overload(None);
+                drop(p);
+                clock.set(open_until(&runtime, account, "m"));
+            }
+        }
+        let now = clock.millis();
+        let mut p = reserve(&runtime, account, "m").unwrap();
+        p.record_overload(None);
+        drop(p);
+        let q_until = runtime
+            .state
+            .lock()
+            .unwrap()
+            .account_overloads
+            .get(account)
+            .unwrap()
+            .quarantine_until;
+        assert!((base * 8 / 10..=base * 12 / 10).contains(&(q_until - now)));
+        clock.set(q_until);
+    }
+}
+
 
 #[test]
 fn circuits_are_model_specific_but_load_is_account_global() {

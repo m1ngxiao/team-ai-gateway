@@ -102,6 +102,21 @@ pub(crate) fn record_route_quality(account_id: &str, status_code: u16) {
 ///
 /// # 返回
 /// 返回函数执行结果
+const OVERLOAD_ROUTE_HEALTH_DELTA: i32 = -35;
+
+pub(crate) fn record_route_overload(account_id: &str) {
+    with_map_mut(|map, now| {
+        let record = map.entry(account_id.to_string()).or_default();
+        if record.updated_at == 0 {
+            record.health_score = DEFAULT_ROUTE_HEALTH_SCORE;
+        }
+        record.updated_at = now;
+        record.health_score = (record.health_score + OVERLOAD_ROUTE_HEALTH_DELTA)
+            .clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE);
+        record.upstream_5xx = record.upstream_5xx.saturating_add(1);
+    });
+}
+
 pub(crate) fn route_health_score(account_id: &str) -> i32 {
     let lock = ROUTE_QUALITY.get_or_init(|| Mutex::new(RouteQualityState::default()));
     let mut state = crate::lock_utils::lock_recover(lock, "route_quality_state");

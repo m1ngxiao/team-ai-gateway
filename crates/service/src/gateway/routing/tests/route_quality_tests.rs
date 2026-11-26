@@ -97,3 +97,16 @@ fn record_path_cleanup_prunes_expired_records() {
     assert!(!state.entries.contains_key("acc_stale"));
     assert!(state.entries.contains_key("acc_fresh"));
 }
+
+#[test]
+fn record_route_overload_penalizes_health_score_and_clamps_at_zero() {
+    let _guard = crate::test_env_guard();
+    clear_route_quality_for_tests();
+    record_route_quality("acc_overload", 200);
+    assert_eq!(route_health_score("acc_overload"), 104);
+    record_route_overload("acc_overload");
+    assert_eq!(route_health_score("acc_overload"), 69);
+    record_route_overload("acc_overload");
+    record_route_overload("acc_overload");
+    assert_eq!(route_health_score("acc_overload"), 0);
+}

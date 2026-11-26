@@ -25,7 +25,7 @@ use super::response_finalize::{
     FinalizeUpstreamResponseOutcome,
 };
 use super::stream_preflight::{
-    preflight_stream_response_with_dynamic_failover, StreamPreflightOutcome,
+    preflight_stream_response_with_observer, StreamPreflightOutcome,
 };
 
 /// 函数 `extract_prompt_cache_key_for_trace`
@@ -808,22 +808,35 @@ pub(in super::super) fn execute_candidate_sequence(
             )
         };
         let Some(account_guard) = account_guard else {
-            let reason = super::super::support::candidates::CandidateSkipReason::Inflight;
-            super::super::super::record_gateway_candidate_skip(
-                super::super::super::GatewayCandidateSkipReason::Inflight,
-            );
+            let cooldown_skip = dynamic_enabled
+                && dynamic_pool::is_account_model_in_cooldown(&account.id, effective_model);
+            let reason = if cooldown_skip {
+                super::super::support::candidates::CandidateSkipReason::Cooldown
+            } else {
+                super::super::support::candidates::CandidateSkipReason::Inflight
+            };
+            super::super::super::record_gateway_candidate_skip(if cooldown_skip {
+                super::super::super::GatewayCandidateSkipReason::Cooldown
+            } else {
+                super::super::super::GatewayCandidateSkipReason::Inflight
+            });
             context.log_candidate_skip(&account.id, idx, reason);
-            skipped_inflight += 1;
+            if cooldown_skip {
+                skipped_cooldown += 1;
+            } else {
+                skipped_inflight += 1;
+            }
             if attempted_account_ids.is_empty() {
                 let bound_account_unavailable =
                     single_send_mode && bound_account_id.as_deref() == Some(account.id.as_str());
                 note_temporary_unavailable(
                     &mut temporary_unavailable,
                     account.id.as_str(),
-                    if bound_account_unavailable {
-                        "bound_account_inflight"
-                    } else {
-                        "account_pool_inflight"
+                    match (cooldown_skip, bound_account_unavailable) {
+                        (true, true) => "bound_account_cooldown",
+                        (true, false) => "account_pool_cooldown",
+                        (false, true) => "bound_account_inflight",
+                        (false, false) => "account_pool_inflight",
                     },
                 );
                 if bound_account_unavailable {
@@ -1026,14 +1039,15 @@ pub(in super::super) fn execute_candidate_sequence(
                 let preflight = if matches!(resp.status().as_u16(), 400 | 422) {
                     StreamPreflightOutcome::Ready(resp)
                 } else {
-                    preflight_stream_response_with_dynamic_failover(
-                    resp,
-                    path,
-                    upstream_is_stream,
-                    has_more_candidates,
-                    overload_budget
-                        .permits(attempted_account_ids.len(), portable_for_overload_retry),
-                    dynamic_enabled,
+                    preflight_stream_response_with_observer(
+                        resp,
+                        path,
+                        upstream_is_stream,
+                        has_more_candidates,
+                        overload_budget
+                            .permits(attempted_account_ids.len(), portable_for_overload_retry),
+                        dynamic_enabled,
+                        health_observer.as_ref(),
                     )
                 };
                 if !matches!(&preflight, StreamPreflightOutcome::OverloadFailover { .. })
