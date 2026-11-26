@@ -119,8 +119,8 @@ class Key(ClosedModel):
     quota_limit_tokens: int | None = Field(default=None, gt=0, le=9007199254740991)
     quota_config_known: bool = False
     weekly_used_cents: int = Field(default=0, ge=0, le=9007199254740991)
-    weekly_limit_cents: int = Field(default=24000, ge=0, le=9007199254740991)
-    weekly_remaining_cents: int = Field(default=24000, ge=0, le=9007199254740991)
+    weekly_limit_cents: int = Field(default=48000, ge=0, le=9007199254740991)
+    weekly_remaining_cents: int = Field(default=48000, ge=0, le=9007199254740991)
     next_release_at: int | None = Field(default=None, ge=0)
     next_release_cents: int = Field(default=0, ge=0, le=9007199254740991)
     is_historical: bool = False

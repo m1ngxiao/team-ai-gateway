@@ -428,6 +428,81 @@ fn respond_model_route_error(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn record_concurrency_gate_rejection(
+    storage: &codexmanager_core::storage::Storage,
+    trace_id: &str,
+    key_id: &str,
+    original_path: &str,
+    path: &str,
+    request_method: &str,
+    response_adapter: super::super::ResponseAdapter,
+    gateway_mode_for_log: Option<&str>,
+    route_strategy_for_log: &'static str,
+    route_source_for_log: &'static str,
+    client_model_for_log: Option<&str>,
+    model_for_log: Option<&str>,
+    model_source_for_log: Option<&str>,
+    client_reasoning_for_log: Option<&str>,
+    reasoning_for_log: Option<&str>,
+    reasoning_source_for_log: Option<&str>,
+    service_tier_for_log: Option<&str>,
+    effective_service_tier_for_log: Option<&str>,
+    service_tier_source_for_log: Option<&str>,
+    started_at: Instant,
+    message: &str,
+) {
+    super::super::record_gateway_request_outcome(path, 429, Some("concurrency_gate"));
+    super::super::trace_log::log_request_final(
+        trace_id,
+        429,
+        Some(key_id),
+        None,
+        Some(message),
+        started_at.elapsed().as_millis(),
+    );
+    super::super::write_request_log(
+        storage,
+        super::super::request_log::RequestLogTraceContext {
+            trace_id: Some(trace_id),
+            original_path: Some(original_path),
+            adapted_path: Some(path),
+            gateway_mode: gateway_mode_for_log,
+            route_strategy: Some(route_strategy_for_log),
+            route_source: Some(route_source_for_log),
+            client_model: client_model_for_log,
+            model_source: model_source_for_log,
+            client_reasoning_effort: client_reasoning_for_log,
+            reasoning_source: reasoning_source_for_log,
+            response_adapter: Some(response_adapter),
+            service_tier: service_tier_for_log,
+            effective_service_tier: effective_service_tier_for_log,
+            service_tier_source: service_tier_source_for_log,
+            ..Default::default()
+        },
+        Some(key_id),
+        None,
+        path,
+        request_method,
+        model_for_log,
+        reasoning_for_log,
+        None,
+        Some(429),
+        super::super::request_log::RequestLogUsage::default(),
+        Some(message),
+        Some(started_at.elapsed().as_millis()),
+    );
+}
+
+fn key_concurrency_wait_timeout() -> Duration {
+    std::env::var("CODEXMANAGER_KEY_CONCURRENCY_WAIT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(5, 180))
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(60))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_aggregate_candidates_for_route(
     storage: &codexmanager_core::storage::Storage,
     protocol_type: &str,
@@ -1447,13 +1522,37 @@ pub(in super::super) fn proxy_validated_request(
             key_id.as_str(),
             max_active,
             ultra_subagent,
-            std::time::Duration::from_secs(30),
+            key_concurrency_wait_timeout(),
         ) {
             Some(guard) => Some(guard),
             None => {
+                let message = "API Key 并发请求已达上限，请稍后重试";
+                record_concurrency_gate_rejection(
+                    &storage,
+                    trace_id.as_str(),
+                    key_id.as_str(),
+                    original_path.as_str(),
+                    path.as_str(),
+                    request_method.as_str(),
+                    response_adapter,
+                    gateway_mode_for_log.as_deref(),
+                    setup.route_strategy_for_log,
+                    setup.route_source_for_log,
+                    client_model_for_log.as_deref(),
+                    model_for_log.as_deref(),
+                    model_source_for_log.as_deref(),
+                    client_reasoning_for_log.as_deref(),
+                    reasoning_for_log.as_deref(),
+                    reasoning_source_for_log.as_deref(),
+                    service_tier_for_log.as_deref(),
+                    effective_service_tier_for_log.as_deref(),
+                    service_tier_source_for_log.as_deref(),
+                    started_at,
+                    message,
+                );
                 let mut response = super::super::error_response::terminal_text_response(
                     429,
-                    "API Key 并发请求已达上限，请稍后重试",
+                    message,
                     Some(trace_id.as_str()),
                 );
                 if let Ok(header) = tiny_http::Header::from_bytes(b"Retry-After", b"30") {
@@ -1472,9 +1571,33 @@ pub(in super::super) fn proxy_validated_request(
             Duration::from_secs(30),
         )
     {
+        let message = "账号并发已满，请稍后重试";
+        record_concurrency_gate_rejection(
+            &storage,
+            trace_id.as_str(),
+            key_id.as_str(),
+            original_path.as_str(),
+            path.as_str(),
+            request_method.as_str(),
+            response_adapter,
+            gateway_mode_for_log.as_deref(),
+            setup.route_strategy_for_log,
+            setup.route_source_for_log,
+            client_model_for_log.as_deref(),
+            model_for_log.as_deref(),
+            model_source_for_log.as_deref(),
+            client_reasoning_for_log.as_deref(),
+            reasoning_for_log.as_deref(),
+            reasoning_source_for_log.as_deref(),
+            service_tier_for_log.as_deref(),
+            effective_service_tier_for_log.as_deref(),
+            service_tier_source_for_log.as_deref(),
+            started_at,
+            message,
+        );
         let mut response = super::super::error_response::terminal_text_response(
             429,
-            "账号并发已满，请稍后重试",
+            message,
             Some(trace_id.as_str()),
         );
         if let Ok(header) = tiny_http::Header::from_bytes(b"Retry-After", b"30") {

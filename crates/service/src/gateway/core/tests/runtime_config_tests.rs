@@ -211,7 +211,7 @@ fn reload_from_env_defaults_keep_request_gate_legacy_unbounded() {
     assert_eq!(front_proxy_max_body_bytes(), 0);
     assert_eq!(
         upstream_stream_timeout(),
-        Some(Duration::from_millis(300_000))
+        Some(Duration::from_millis(600_000))
     );
     assert!(request_compression_enabled());
     assert!(codex_image_generation_enabled());

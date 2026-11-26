@@ -1472,7 +1472,7 @@ pub(crate) fn read_weekly_quota_overview_with_storage(
     storage: &Storage,
 ) -> Result<Value, String> {
     let now = codexmanager_core::storage::now_ts();
-    let key_limit = codexmanager_core::storage::DEFAULT_KEY_WEEKLY_LIMIT_CENTS;
+    let key_limit = codexmanager_core::storage::key_weekly_limit_cents();
     let account_limit = codexmanager_core::storage::DEFAULT_ACCOUNT_WEEKLY_LIMIT_CENTS;
 
     let keys = storage

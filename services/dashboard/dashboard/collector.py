@@ -1003,6 +1003,29 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
     return weather[:50]
 
 
+DEFAULT_KEY_WEEKLY_LIMIT_CENTS = 48000
+
+
+def key_weekly_limit_cents(config=None):
+    for env_name in ("DASHBOARD_KEY_WEEKLY_LIMIT_CENTS", "CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS"):
+        raw = os.environ.get(env_name)
+        if raw is not None:
+            try:
+                parsed = int(raw.strip())
+                if parsed > 0:
+                    return parsed
+            except ValueError:
+                pass
+    if isinstance(config, dict) and config.get("weekly_limit_cents") is not None:
+        try:
+            parsed = int(config["weekly_limit_cents"])
+            if parsed > 0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_KEY_WEEKLY_LIMIT_CENTS
+
+
 def collect(config, now=None):
     now = int(time.time()) if now is None else now
     today = datetime.fromtimestamp(now, TZ).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1152,6 +1175,7 @@ def collect(config, now=None):
             "next_attempt_at": timestamp(usage["next_attempt_at"]) if usage else None,
             "last_error": claude_usage_error(usage["last_error"]) if usage else None,
         })
+    weekly_limit_cents = key_weekly_limit_cents(config)
     keys = []
     for row in raw_keys:
         key_id = row["id"]
@@ -1163,8 +1187,8 @@ def collect(config, now=None):
                      "last_used_at": optional_timestamp(row["last_used_at"]),
                      "usage": {name: data[0].get(key_id, zero()) for name, data in periods.items()},
                      "weekly_used_cents": key_weekly_cents.get(key_id, 0),
-                     "weekly_limit_cents": 24000,
-                     "weekly_remaining_cents": max(0, 24000 - key_weekly_cents.get(key_id, 0)),
+                     "weekly_limit_cents": weekly_limit_cents,
+                     "weekly_remaining_cents": max(0, weekly_limit_cents - key_weekly_cents.get(key_id, 0)),
                      "next_release_at": release[0] if release else None,
                      "next_release_cents": release[1] if release else 0,
                      **key_metadata(row, public_models)})
@@ -1256,7 +1280,7 @@ def main():
                 raise SystemExit(1) from None
         if args.once:
             break
-        time.sleep(max(5, 60 - (time.monotonic() - started)))
+        time.sleep(max(5, 15 - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ pub use proxy_profiles::derive_proxy_profile_url_metadata;
 pub use quota_ledger::{
     AccountWeeklyUsage, KeyQuotaState, KeyRollingUsageSummary, QuotaResetEvent,
     DEFAULT_ACCOUNT_WEEKLY_LIMIT_CENTS,
-    DEFAULT_KEY_WEEKLY_LIMIT_CENTS, SECONDS_PER_HOUR, SECONDS_PER_WEEK,
+    DEFAULT_KEY_WEEKLY_LIMIT_CENTS, key_weekly_limit_cents, SECONDS_PER_HOUR, SECONDS_PER_WEEK,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1710,7 +1710,7 @@ pub struct Storage {
 impl Storage {
     fn configure_connection(conn: &Connection) -> Result<()> {
         // 中文注释：并发写入时给 SQLite 一点等待时间，避免瞬时 lock 导致请求直接失败。
-        conn.busy_timeout(Duration::from_millis(10_000))?;
+        conn.busy_timeout(Duration::from_millis(15_000))?;
         // 中文注释：复杂筛选/聚合的临时 B-tree 优先走内存，减少报表查询落盘开销。
         conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")?;
         Ok(())

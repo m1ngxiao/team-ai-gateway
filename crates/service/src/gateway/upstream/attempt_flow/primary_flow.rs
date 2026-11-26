@@ -76,11 +76,19 @@ fn resolve_chatgpt_primary_authorization(
             if token.access_token.trim().is_empty() {
                 return Err(err);
             }
-            log::warn!(
-                "event=gateway_agent_identity_resolution_failed account_id={} error={}",
-                account.id,
-                err
-            );
+            if err.contains("cooling down") {
+                log::debug!(
+                    "event=gateway_agent_identity_resolution_failed account_id={} error={}",
+                    account.id,
+                    err
+                );
+            } else {
+                log::warn!(
+                    "event=gateway_agent_identity_resolution_failed account_id={} error={}",
+                    account.id,
+                    err
+                );
+            }
         }
     }
     resolve_chatgpt_primary_bearer(token)

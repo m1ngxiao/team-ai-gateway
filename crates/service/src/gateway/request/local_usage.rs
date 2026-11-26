@@ -1,6 +1,6 @@
 use chrono::{FixedOffset, TimeZone};
 use codexmanager_core::storage::{
-    now_ts, KeyRollingUsageSummary, Storage, DEFAULT_KEY_WEEKLY_LIMIT_CENTS, SECONDS_PER_WEEK,
+    key_weekly_limit_cents, now_ts, KeyRollingUsageSummary, Storage, SECONDS_PER_WEEK,
 };
 use serde_json::{json, Value};
 use tiny_http::{Header, Request};
@@ -326,7 +326,7 @@ pub(crate) fn build_key_quota_response_headers(storage: &Storage, key_id: &str) 
     let Ok(summary) = storage.key_rolling_7d_usage_summary(key_id, now) else {
         return Vec::new();
     };
-    build_quota_headers_from_summary(&summary, DEFAULT_KEY_WEEKLY_LIMIT_CENTS, now)
+    build_quota_headers_from_summary(&summary, key_weekly_limit_cents(), now)
 }
 
 pub(super) fn build_quota_headers_from_summary(
@@ -467,7 +467,7 @@ pub(super) fn maybe_respond_local_usage(
         }
     };
 
-    let limit_cents = DEFAULT_KEY_WEEKLY_LIMIT_CENTS;
+    let limit_cents = key_weekly_limit_cents();
     let used_cents = summary.used_cents.max(0);
     let remaining_cents = (limit_cents - used_cents).max(0);
     let label = key.name.as_deref().unwrap_or("-");
@@ -703,7 +703,7 @@ pub(crate) fn build_ws_local_usage_reply(
         .map_err(|err| (503, format!("read weekly usage failed: {err}")))?;
     let label = key.name.as_deref().unwrap_or("-");
     let markdown =
-        format_chat_usage_markdown(label, &key.status, &summary, DEFAULT_KEY_WEEKLY_LIMIT_CENTS, now);
+        format_chat_usage_markdown(label, &key.status, &summary, key_weekly_limit_cents(), now);
     let model_name = client_model.as_deref().unwrap_or("gpt-5");
     let events = render_openai_responses_stream_events(trace_id, model_name, markdown.as_str(), now)
         .into_iter()
@@ -1399,7 +1399,7 @@ mod tests {
         assert_eq!(reply.events.len(), 9);
         assert_eq!(reply.client_model.as_deref(), Some("gpt-5.4"));
         assert!(reply.events[8].contains(r#""type":"response.completed""#));
-        assert!(reply.events[4].contains("$240.00"));
+        assert!(reply.events[4].contains("$480.00"));
 
         let normal_ws_frame = r#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#;
         assert!(!is_ws_local_usage_frame(normal_ws_frame));

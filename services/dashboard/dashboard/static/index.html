@@ -354,7 +354,7 @@
           <article class="card">
             <div class="card-head wrap-head">
               <div>
-                <p class="eyebrow">MEMBER KEYS &amp; ROLLING $240 QUOTA</p>
+                <p class="eyebrow">MEMBER KEYS &amp; ROLLING $480 QUOTA</p>
                 <h2 class="card-title">成员专属 Key 与个人额度总览</h2>
               </div>
               <div class="toolbar inline-toolbar">
@@ -370,6 +370,7 @@
                   <option value="today_desc">今日请求 ↓</option>
                   <option value="recent_desc">最近活跃 ↓</option>
                 </select>
+                <button type="button" id="open-reset-quota-btn" class="btn subtle danger-btn">重置全员额度</button>
               </div>
             </div>
             <div id="keys-summary-strip" class="mini-kpi-row"></div>
@@ -379,7 +380,7 @@
                   <tr>
                     <th>成员 / Key</th>
                     <th>状态与分组</th>
-                    <th>$240 滚动 7 天剩余 / 已用</th>
+                    <th>$480 滚动 7 天剩余 / 已用</th>
                     <th>下次额度释放</th>
                     <th class="num">今日请求</th>
                     <th class="num">近 7 天用量</th>
@@ -614,6 +615,32 @@
       </div>
       <textarea id="terminal-copy-buffer" class="copy-staging" readonly aria-hidden="true"></textarea>
       <div id="terminal-modal-body" class="terminal-modal-body"></div>
+    </section>
+  </div>
+
+  <!-- Global Weekly Quota Reset Modal -->
+  <div id="quota-reset-modal" class="terminal-modal-root" hidden>
+    <button type="button" id="quota-reset-backdrop" class="drawer-backdrop" aria-label="关闭重置全员额度弹窗"></button>
+    <section class="terminal-modal quota-reset-modal" role="dialog" aria-modal="true" aria-labelledby="quota-reset-modal-title">
+      <div class="drawer-head">
+        <div>
+          <p class="eyebrow">ADMIN QUOTA EPOCH RESET</p>
+          <h2 id="quota-reset-modal-title">重置全员本周已用额度</h2>
+        </div>
+        <button type="button" class="btn subtle" id="quota-reset-close" aria-label="关闭">关闭</button>
+      </div>
+      <form id="quota-reset-form" class="terminal-modal-body" autocomplete="off">
+        <p class="card-note">将清零团队所有成员 Key 的当前滚动 7 天已用额度计数（不会改变任何成员的 API Key 密钥）。此操作立即生效，请谨慎确认。</p>
+        <div class="field-group">
+          <label for="quota-reset-password">管理员重置密码</label>
+          <input id="quota-reset-password" name="password" type="password" maxlength="128" placeholder="请输入重置密码（区分大小写）" required>
+        </div>
+        <p id="quota-reset-status" class="form-error" role="alert"></p>
+        <div class="quota-reset-actions">
+          <button type="button" id="quota-reset-cancel" class="btn subtle">取消</button>
+          <button type="submit" id="quota-reset-submit" class="btn primary">确认重置全员额度</button>
+        </div>
+      </form>
     </section>
   </div>
 </body>

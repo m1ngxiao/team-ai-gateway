@@ -169,7 +169,7 @@ const fixture = {
       last_used_at: Math.floor(Date.now() / 1000) - 120,
       usage: { today: usage(1000), week: usage(5000), recorded: usage(9000) },
       weekly_used_cents: 12460,
-      weekly_limit_cents: 24000,
+      weekly_limit_cents: 48000,
       weekly_remaining_cents: 11540,
       next_release_at: Math.floor(Date.now() / 1000) + 3600,
       next_release_cents: 25,
@@ -423,3 +423,38 @@ test("terminal quota modal opens from topbar & personal cabin and toggles origin
   vm.runInContext("openTerminalModal();", context);
   assert.equal(elements.get("terminal-modal").hidden, false);
 });
+
+test("quota reset modal validates password case-sensitively via API without leaking secrets", async () => {
+  let calledBody = null;
+  const { context, elements } = setup(async (path, init) => {
+    if (path === "/api/dashboard/bootstrap") return { ok: false, status: 401 };
+    if (path === "/api/quota/reset-all") {
+      calledBody = JSON.parse(init.body);
+      assert.equal(init.headers["X-CSRF-Token"], "viewer-csrf");
+      if (calledBody.password !== "TestResetPass99") {
+        return { ok: false, status: 403, json: async () => ({ detail: "invalid_reset_password" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, reset_keys: 22, occurred_at: 1795680000 }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
+  await vm.runInContext("bootstrap()", context);
+  await vm.runInContext('csrfToken = "viewer-csrf";', context);
+  assert.equal(elements.get("quota-reset-modal").hidden, true);
+  elements.get("open-reset-quota-btn").listeners.click();
+  assert.equal(elements.get("quota-reset-modal").hidden, false);
+
+  elements.get("quota-reset-password").value = "testresetpass99";
+  await elements.get("quota-reset-form").listeners.submit({ preventDefault() {} });
+  assert.match(elements.get("quota-reset-status").textContent, /密码错误/);
+
+  elements.get("quota-reset-password").value = "TestResetPass99";
+  await elements.get("quota-reset-form").listeners.submit({ preventDefault() {} });
+  assert.deepEqual(calledBody, { password: "TestResetPass99" });
+  assert.match(elements.get("quota-reset-status").textContent, /22 个 Key/);
+  assert.equal(elements.get("quota-reset-password").value, "");
+
+  elements.get("quota-reset-close").listeners.click();
+  assert.equal(elements.get("quota-reset-modal").hidden, true);
+});
+

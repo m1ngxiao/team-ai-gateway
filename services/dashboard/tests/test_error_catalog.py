@@ -80,7 +80,7 @@ def test_collector_enriches_daily_signatures_model_weather_and_fractional_cents(
     # Verify fractional weekly cents accuracy (0.10 + 0.20 + 0.27 = 0.57 => 57 cents) and next release
     key_a = next(k for k in snap["keys"] if k["id"] == public_id("key", "internal-key-a", sample["config"]["id_secret"]))
     assert key_a["weekly_used_cents"] == 57
-    assert key_a["weekly_remaining_cents"] == 24000 - 57
+    assert key_a["weekly_remaining_cents"] == 48000 - 57
     assert key_a["next_release_at"] is not None
     assert key_a["next_release_cents"] > 0
 

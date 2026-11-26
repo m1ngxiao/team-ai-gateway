@@ -1948,3 +1948,32 @@ h1, h2, h3, h4, p, ul {
   justify-content: flex-end;
   margin-top: 2px;
 }
+
+.btn.danger-btn {
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+
+.btn.danger-btn:hover {
+  border-color: rgba(244, 63, 94, 0.75);
+  background: rgba(244, 63, 94, 0.14);
+  color: #fecdd3;
+}
+
+.terminal-modal.quota-reset-modal {
+  max-width: 480px;
+}
+
+.quota-reset-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.form-success {
+  min-height: 18px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--emerald);
+}

@@ -25,7 +25,7 @@ let terminalOriginMode = "public";
 const VIEW_META = {
   overview: { eyebrow: "OBSERVATORY · COMMAND DECK", title: "团队调度与健康概览" },
   errors: { eyebrow: "PILLAR 03 · DAILY ERROR DIAGNOSTICS", title: "中转站每日报错与含义诊断" },
-  keys: { eyebrow: "PILLAR 01 · MEMBER QUOTAS", title: "成员专属 Key 与 $240 额度" },
+  keys: { eyebrow: "PILLAR 01 · MEMBER QUOTAS", title: "成员专属 Key 与 $480 额度" },
   accounts: { eyebrow: "PILLAR 02 · SHARED GPT POOL", title: "GPT 共享 Pro 20X 账号池" },
   usage: { eyebrow: "CONSUMPTION & GROUPS", title: "团队用量、分组与模型分布" },
   models: { eyebrow: "MODEL WEATHER & CATALOG", title: "模型实时气象与价格目录" },
@@ -80,8 +80,8 @@ const ERROR_DICTIONARY_REF = [
     meaning: "OpenAI 官方后端处理请求时出现偶发 server_error。",
     action: "外部瞬时波动，通常立即重试一次即可恢复。" },
   { signature: "key_weekly_quota_exhausted", layer: "member_policy", severity: "warn", codes: [429],
-    title: "个人滚动 7 天 $240 额度已满 (429)",
-    meaning: "成员专属 Key 过去 168 小时已计费消耗达到 $240.00 上限。",
+    title: "个人滚动 7 天 $480 额度已满 (429)",
+    meaning: "成员专属 Key 过去 168 小时已计费消耗达到 $480.00 上限。",
     action: "在概览「个人账户额度舱」查看下一笔账单滑出 7 天窗口的精确释放时间与金额。" },
   { signature: "key_concurrency_limit", layer: "member_policy", severity: "info", codes: [429],
     title: "触发单 Key 并发保护上限 (429)",
@@ -400,7 +400,7 @@ function syncMemberSelectors() {
     const opts = [el("option", "", placeholder)];
     opts[0].value = "";
     for (const k of keys) {
-      const rem = fmtCents(k.weekly_remaining_cents ?? 24000);
+      const rem = fmtCents(k.weekly_remaining_cents ?? (k.weekly_limit_cents || 48000));
       const label = k.status === "disabled" ? `${k.label} (已停用)` : `${k.label} · 余 ${rem}`;
       const opt = el("option", "", label);
       opt.value = k.id;
@@ -461,7 +461,7 @@ function renderPersonalCabin() {
 
     const chips = el("div", "chip-cloud");
     for (const item of topActive) {
-      const rem = fmtCents(item.weekly_remaining_cents ?? 24000);
+      const rem = fmtCents(item.weekly_remaining_cents ?? (item.weekly_limit_cents || 48000));
       const chip = el("button", "member-chip", item.label, el("span", "member-chip-amt", rem));
       chip.type = "button";
       chip.addEventListener("click", () => selectMember(item.id));
@@ -470,12 +470,12 @@ function renderPersonalCabin() {
 
     const totalTeamUsedToday = snapshot?.totals?.today?.estimated_usd || 0;
     const maxMemberUsed = keys.reduce((mx, k) => Math.max(mx, k.weekly_used_cents || 0), 0);
-    const healthyCount = keys.filter((k) => k.status === "enabled" && (k.weekly_remaining_cents ?? 24000) > 2400).length;
+    const healthyCount = keys.filter((k) => k.status === "enabled" && (k.weekly_remaining_cents ?? (k.weekly_limit_cents || 48000)) > 4800).length;
 
     const summaryStats = el(
       "div",
       "personal-stats-grid",
-      el("div", "stat-tile", el("span", "stat-tile-label", "全队个人周上限"), el("span", "stat-tile-val num", "$240.00"), el("span", "stat-tile-sub", "滚动 168 小时释放")),
+      el("div", "stat-tile", el("span", "stat-tile-label", "全队个人周上限"), el("span", "stat-tile-val num", "$480.00"), el("span", "stat-tile-sub", "滚动 168 小时释放")),
       el("div", "stat-tile", el("span", "stat-tile-label", "成员余量充足"), el("span", "stat-tile-val num", `${healthyCount} / ${keys.length}`), el("span", "stat-tile-sub", `最高已用 ${fmtCents(maxMemberUsed)}`)),
       el("div", "stat-tile", el("span", "stat-tile-label", "团队今日参考消耗"), el("span", "stat-tile-val num", fmtUsd(totalTeamUsedToday)), el("span", "stat-tile-sub", "点击姓名秒查个人账单"))
     );
@@ -503,7 +503,7 @@ function renderPersonalCabin() {
     return;
   }
 
-  const limitCents = selected.weekly_limit_cents || 24000;
+  const limitCents = selected.weekly_limit_cents || 48000;
   const usedCents = clamp(selected.weekly_used_cents || 0, 0, limitCents);
   const remCents = selected.weekly_remaining_cents ?? Math.max(0, limitCents - usedCents);
   const remPct = clamp((remCents / limitCents) * 100, 0, 100);
@@ -1166,18 +1166,18 @@ function renderKeysView() {
   });
 
   filtered.sort((a, b) => {
-    if (sortMode === "remaining_asc") return (a.weekly_remaining_cents ?? 24000) - (b.weekly_remaining_cents ?? 24000);
+    if (sortMode === "remaining_asc") return (a.weekly_remaining_cents ?? (a.weekly_limit_cents || 48000)) - (b.weekly_remaining_cents ?? (b.weekly_limit_cents || 48000));
     if (sortMode === "today_desc") return (b.usage?.today?.requests || 0) - (a.usage?.today?.requests || 0);
     if (sortMode === "recent_desc") return (b.last_used_at || 0) - (a.last_used_at || 0);
     return (b.weekly_used_cents || 0) - (a.weekly_used_cents || 0) || (b.usage?.week?.requests || 0) - (a.usage?.week?.requests || 0);
   });
 
   const enabled = keys.filter((k) => k.status === "enabled").length;
-  const nearLimit = keys.filter((k) => (k.weekly_remaining_cents ?? 24000) <= 2400).length;
+  const nearLimit = keys.filter((k) => (k.weekly_remaining_cents ?? (k.weekly_limit_cents || 48000)) <= 4800).length;
   const total7dCents = keys.reduce((s, k) => s + (k.weekly_used_cents || 0), 0);
   byId("keys-summary-strip").replaceChildren(
     el("div", "kpi-card", el("span", "kpi-label", "启用成员 Key"), el("span", "kpi-value num", `${enabled} / ${keys.length}`), el("span", "kpi-sub", "每人独立专属 Key")),
-    el("div", "kpi-card", el("span", "kpi-label", "接近或到达 $240 上限"), el("span", `kpi-value num ${nearLimit > 0 ? "tone-amber" : "tone-emerald"}`, `${nearLimit} 人`), el("span", "kpi-sub", "余量 <= $24.00 预警")),
+    el("div", "kpi-card", el("span", "kpi-label", "接近或到达 $480 上限"), el("span", `kpi-value num ${nearLimit > 0 ? "tone-amber" : "tone-emerald"}`, `${nearLimit} 人`), el("span", "kpi-sub", "余量 <= $48.00 预警")),
     el("div", "kpi-card", el("span", "kpi-label", "当前成员 7 天已计费合计"), el("span", "kpi-value num", fmtCents(total7dCents)), el("span", "kpi-sub", "按滚动 168h 滑窗统计"))
   );
 
@@ -1192,7 +1192,7 @@ function renderKeysView() {
 
   tbody.replaceChildren(
     ...filtered.map((k) => {
-      const limitCents = k.weekly_limit_cents || 24000;
+      const limitCents = k.weekly_limit_cents || 48000;
       const usedCents = clamp(k.weekly_used_cents || 0, 0, limitCents);
       const remCents = k.weekly_remaining_cents ?? Math.max(0, limitCents - usedCents);
       const remPct = clamp((remCents / limitCents) * 100, 0, 100);
@@ -1236,7 +1236,7 @@ function renderKeysView() {
 
 function openMemberDrawer(keyItem) {
   const nowSec = Math.floor(Date.now() / 1000);
-  const limitCents = keyItem.weekly_limit_cents || 24000;
+  const limitCents = keyItem.weekly_limit_cents || 48000;
   const usedCents = clamp(keyItem.weekly_used_cents || 0, 0, limitCents);
   const remCents = keyItem.weekly_remaining_cents ?? Math.max(0, limitCents - usedCents);
   const periods = [
@@ -1692,6 +1692,7 @@ function showLogin() {
   }
   byId("drawer-root").hidden = true;
   byId("terminal-modal").hidden = true;
+  closeQuotaResetModal();
   byId("app-shell").hidden = true;
   byId("login-panel").hidden = false;
 }
@@ -1819,7 +1820,7 @@ function copySnippetText(text, btn) {
 function buildTerminalPreviewText(selected, nowSec) {
   const label = selected ? selected.label : "示例成员";
   const status = selected ? String(selected.status || "active").toUpperCase() : "ACTIVE";
-  const limitCents = selected ? (selected.weekly_limit_cents || 24000) : 24000;
+  const limitCents = selected ? (selected.weekly_limit_cents || 48000) : 48000;
   const usedCents = selected ? clamp(selected.weekly_used_cents || 0, 0, limitCents) : 5360;
   const remCents = Math.max(0, limitCents - usedCents);
   const pct = limitCents > 0 ? Math.min(100, (usedCents * 100) / limitCents) : 0;
@@ -1895,7 +1896,7 @@ function renderTerminalModal() {
   const whoBadge = el(
     "span",
     selected ? "status-pill tone-emerald" : "status-pill tone-sky",
-    selected ? `当前成员预览：${selected.label} · 剩余 ${fmtCents(selected.weekly_remaining_cents ?? 24000)}` : "未选成员视角（显示示例卡片，选择右上角姓名即实时预览）"
+    selected ? `当前成员预览：${selected.label} · 剩余 ${fmtCents(selected.weekly_remaining_cents ?? (selected.weekly_limit_cents || 48000))}` : "未选成员视角（显示示例卡片，选择右上角姓名即实时预览）"
   );
 
   const toolbar = el(
@@ -1963,7 +1964,7 @@ function renderTerminalModal() {
   body.replaceChildren(
     toolbar,
     previewSection,
-    buildSnippetBlock("方式 1 · 对话内直接发送（零配置 · Codex CLI & Claude Code 通用）", "本地拦截响应耗时 <1ms，计费日志固定 0 Token / $0.00，甚至 Key 用满 $240 后依然可查。", chatSnippet),
+    buildSnippetBlock("方式 1 · 对话内直接发送（零配置 · Codex CLI & Claude Code 通用）", "本地拦截响应耗时 <1ms，计费日志固定 0 Token / $0.00，甚至 Key 用满 $480 后依然可查。", chatSnippet),
     buildSnippetBlock("方式 2 · 终端 curl / gq 快捷命令（零消耗 · JSON / 卡片 / Statusline）", "公网与内网入口均统一走 /v1/usage，支持 ?pretty=1 / ?format=statusline / 默认 JSON 三种格式。", curlSnippet),
     buildSnippetBlock("方式 3 · Claude Code 推荐配置 + 底部 Statusline + /quota 指令", "同一把团队 Key 直接兼容 Claude Code，网关自动适配 Haiku/Sonnet/Opus 子代理与长上下文后缀。", claudeSnippet)
   );
@@ -1979,6 +1980,102 @@ function openTerminalModal() {
 function closeTerminalModal() {
   const modal = byId("terminal-modal");
   if (modal) modal.hidden = true;
+}
+
+let pendingQuotaReset = false;
+
+function openQuotaResetModal() {
+  const modal = byId("quota-reset-modal");
+  if (!modal) return;
+  const input = byId("quota-reset-password");
+  const statusEl = byId("quota-reset-status");
+  if (input) input.value = "";
+  if (statusEl) {
+    statusEl.setAttribute("class", "form-error");
+    statusEl.textContent = "";
+  }
+  modal.hidden = false;
+  if (input && typeof input.focus === "function") input.focus();
+}
+
+function closeQuotaResetModal() {
+  const modal = byId("quota-reset-modal");
+  const input = byId("quota-reset-password");
+  const statusEl = byId("quota-reset-status");
+  if (input) input.value = "";
+  if (statusEl) {
+    statusEl.setAttribute("class", "form-error");
+    statusEl.textContent = "";
+  }
+  if (modal) modal.hidden = true;
+}
+
+async function handleQuotaReset(ev) {
+  ev.preventDefault();
+  if (pendingQuotaReset || !csrfToken) return;
+  const input = byId("quota-reset-password");
+  const statusEl = byId("quota-reset-status");
+  const submitBtn = byId("quota-reset-submit");
+  const password = input ? input.value : "";
+  if (!password) {
+    if (statusEl) {
+      statusEl.setAttribute("class", "form-error");
+      statusEl.textContent = "请输入重置密码";
+    }
+    return;
+  }
+  pendingQuotaReset = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "正在重置…";
+  }
+  if (statusEl) {
+    statusEl.setAttribute("class", "form-error");
+    statusEl.textContent = "";
+  }
+  try {
+    const res = await fetch("/api/quota/reset-all", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+      body: JSON.stringify({ password }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok) {
+      if (statusEl) statusEl.setAttribute("class", "form-error");
+      if (res.status === 403 && body.detail === "invalid_reset_password") {
+        statusEl.textContent = "密码错误（区分大小写），请重新输入";
+      } else if (res.status === 429) {
+        statusEl.textContent = "密码尝试次数过多，请 1 分钟后再试";
+      } else {
+        statusEl.textContent = body.detail ? `重置失败：${body.detail}` : `重置失败 HTTP ${res.status}`;
+      }
+      return;
+    }
+    if (input) input.value = "";
+    if (statusEl) {
+      statusEl.setAttribute("class", "form-success");
+      statusEl.textContent = `已成功重置全员 ${body.reset_keys ?? 0} 个 Key 的本周额度，约 15 秒内自动刷新显示`;
+    }
+    if (typeof setTimeout === "function") {
+      setTimeout(() => { loadDashboard(); }, 16000);
+    }
+  } catch {
+    if (statusEl) {
+      statusEl.setAttribute("class", "form-error");
+      statusEl.textContent = "网络请求失败，请检查看板连接";
+    }
+  } finally {
+    pendingQuotaReset = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "确认重置全员额度";
+    }
+  }
 }
 
 async function bootstrap() {
@@ -2047,11 +2144,17 @@ async function bootstrap() {
   byId("terminal-guide-button").addEventListener("click", openTerminalModal);
   byId("terminal-modal-close").addEventListener("click", closeTerminalModal);
   byId("terminal-modal-backdrop").addEventListener("click", closeTerminalModal);
+  byId("open-reset-quota-btn").addEventListener("click", openQuotaResetModal);
+  byId("quota-reset-close").addEventListener("click", closeQuotaResetModal);
+  byId("quota-reset-cancel").addEventListener("click", closeQuotaResetModal);
+  byId("quota-reset-backdrop").addEventListener("click", closeQuotaResetModal);
+  byId("quota-reset-form").addEventListener("submit", handleQuotaReset);
   byId("drawer-close").addEventListener("click", () => { byId("drawer-root").hidden = true; });
   byId("drawer-backdrop").addEventListener("click", () => { byId("drawer-root").hidden = true; });
   window.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
     if (!byId("terminal-modal").hidden) closeTerminalModal();
+    if (!byId("quota-reset-modal").hidden) closeQuotaResetModal();
     if (!byId("drawer-root").hidden) byId("drawer-root").hidden = true;
   });
   window.addEventListener("hashchange", () => {

@@ -28,6 +28,9 @@ MAX_SNAPSHOT = 4 * 1024 * 1024
 MAX_SPEED_BODY = 8192
 ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 DEFAULT_SPEEDTEST_URL = "http://10.10.2.10:48760/v1/responses"
+DEFAULT_GATEWAY_RPC_URL = "http://10.10.2.10:48760/rpc"
+DEFAULT_RPC_TOKEN_FILE = "/run/gateway/rpc-token"
+DEFAULT_QUOTA_RESET_PASSWORD = ""
 GATEWAY_METRICS_URL = os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", "http://10.10.2.10:48760/metrics")
 _ACCOUNT_INFLIGHT_RE = re.compile(r'^codexmanager_gateway_account_inflight\{account_id="([^"]+)"\}\s+(\d+)')
 
@@ -95,6 +98,72 @@ def collect_live_inflight(id_secret=None):
             account_id = _public_account_id(match.group(1), id_secret) if id_secret else match.group(1)
             accounts[account_id] = int(match.group(2))
     return {"accounts": accounts, "total": sum(accounts.values()), "available": True, "at": int(time.time())}
+
+
+def _validate_plain_http_url(url: str, err_msg: str):
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(err_msg)
+    return parsed
+
+
+def call_gateway_global_quota_reset(
+    rpc_url: str, rpc_token_file: Path, confirmed_by: str = "dashboard_admin"
+) -> dict:
+    """Invoke codexmanager quota/officialGlobalReset RPC to reset all keys' rolling weekly epoch."""
+    parsed = _validate_plain_http_url(rpc_url, "invalid_gateway_rpc_url")
+    try:
+        token = rpc_token_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError("rpc_token_unavailable") from exc
+    if not token:
+        raise ValueError("rpc_token_unavailable")
+    connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    connection = connection_class(parsed.hostname, port, timeout=15)
+    path = parsed.path or "/rpc"
+    if parsed.query:
+        path += "?" + parsed.query
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "quota/officialGlobalReset",
+        "params": {"confirmedBy": confirmed_by},
+    }).encode("utf-8")
+    try:
+        connection.request(
+            "POST",
+            path,
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-CodexManager-Rpc-Token": token,
+            },
+        )
+        response = connection.getresponse()
+        raw = response.read(65536)
+        if response.status != 200:
+            raise ValueError(f"gateway_rpc_http_{response.status}")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("error"):
+            err = data.get("error") if isinstance(data, dict) else None
+            msg = err.get("message") if isinstance(err, dict) else "gateway_rpc_error"
+            raise ValueError(str(msg)[:200])
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise ValueError("invalid_gateway_rpc_result")
+        return {
+            "ok": True,
+            "reset_keys": int(result.get("resetKeys") or 0),
+            "occurred_at": int(result.get("occurredAt") or int(time.time())),
+        }
+    finally:
+        connection.close()
 
 
 def run_speedtest(url, api_key, model, prompt):
@@ -193,6 +262,9 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
         id_secret = None
     origins = config.get("origins", [])
     speedtest_url = os.environ.get("DASHBOARD_SPEEDTEST_URL", DEFAULT_SPEEDTEST_URL)
+    gateway_rpc_url = os.environ.get("DASHBOARD_GATEWAY_RPC_URL", DEFAULT_GATEWAY_RPC_URL)
+    rpc_token_file = Path(os.environ.get("DASHBOARD_RPC_TOKEN_FILE", DEFAULT_RPC_TOKEN_FILE))
+    quota_reset_password = os.environ.get("DASHBOARD_QUOTA_RESET_PASSWORD", DEFAULT_QUOTA_RESET_PASSWORD)
     parsed_speedtest = urlsplit(speedtest_url)
     if (
         parsed_speedtest.scheme not in {"http", "https"}
@@ -427,6 +499,53 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
             raise HTTPException(502, str(error)[:320]) from None
         finally:
             speedtest_slots.release()
+
+    @app.post("/api/quota/reset-all")
+    async def reset_all_quotas(request: Request):
+        require_origin(request)
+        csrf = session(request)
+        if not hmac.compare_digest(request.headers.get("x-csrf-token", "").encode(), csrf.encode()):
+            raise HTTPException(403, "csrf_invalid")
+        address = request.client.host if request.client else "unknown"
+        if not auth.allow_attempt(f"quota-reset:{address}"):
+            raise HTTPException(429, "try_again_later", headers={"Retry-After": "60"})
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            raise HTTPException(415, "json_required")
+        raw = bytearray()
+        try:
+            async with asyncio.timeout(5):
+                async for chunk in request.stream():
+                    raw.extend(chunk)
+                    if len(raw) > MAX_BODY:
+                        raise HTTPException(413, "request_too_large")
+        except TimeoutError:
+            raise HTTPException(408, "body_timeout") from None
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict) or set(body) != {"password"}:
+                raise ValueError()
+            password = body["password"]
+            if not isinstance(password, str) or not 1 <= len(password) <= 128:
+                raise ValueError()
+            password.encode("utf-8")
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            raise HTTPException(400, "invalid_reset_request") from None
+        if not quota_reset_password or not hmac.compare_digest(
+            password.encode("utf-8"), quota_reset_password.encode("utf-8")
+        ):
+            LOG.info("quota_reset_rejected")
+            raise HTTPException(403, "invalid_reset_password")
+        try:
+            result = await run_in_threadpool(
+                call_gateway_global_quota_reset, gateway_rpc_url, rpc_token_file, "dashboard_admin"
+            )
+        except (ValueError, OSError) as error:
+            LOG.warning("quota_reset_failed type=%s", type(error).__name__)
+            raise HTTPException(502, str(error)[:200]) from None
+        LOG.info("quota_reset_accepted reset_keys=%s", result.get("reset_keys"))
+        response = JSONResponse(result)
+        renew_cookie(request, response)
+        return response
 
     @app.get("/api/live")
     def live(request: Request):

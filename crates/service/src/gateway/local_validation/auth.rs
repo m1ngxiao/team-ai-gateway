@@ -188,7 +188,7 @@ fn ensure_active_api_key(
             )
             .with_key_id(api_key.id.clone())
         })?;
-    let limit_cents = codexmanager_core::storage::DEFAULT_KEY_WEEKLY_LIMIT_CENTS;
+    let limit_cents = codexmanager_core::storage::key_weekly_limit_cents();
     if used_cents >= limit_cents {
         if debug {
             log::warn!(
