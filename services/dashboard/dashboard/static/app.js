@@ -35,7 +35,7 @@ const VIEW_META = {
 const LAYER_META = {
   gateway_pool: { label: "网关与共享号池", owner: "网关 / 容量迭代", tone: "rose", desc: "本地处理异常、3 号池并发打满或共享账号短冷却" },
   upstream_openai: { label: "OpenAI 上游波动", owner: "外部上游 / 网络", tone: "amber", desc: "官方模型容量繁忙、安全风控拦截或跨境流中断" },
-  member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$240 滚动周额度满、单并发或 Key / 模型名配置错误" },
+  member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$480 滚动周额度满、单人 3 并发排队超时或 Key / 模型名配置错误" },
   client_cancelled: { label: "客户端主动取消", owner: "正常手动停止", tone: "muted", desc: "IDE 点击 Stop 或本地断连（499），净成功率已剔除" },
 };
 
@@ -85,7 +85,7 @@ const ERROR_DICTIONARY_REF = [
     action: "在概览「个人账户额度舱」查看下一笔账单滑出 7 天窗口的精确释放时间与金额。" },
   { signature: "key_concurrency_limit", layer: "member_policy", severity: "info", codes: [429],
     title: "触发单 Key 并发保护上限 (429)",
-    meaning: "同一专属 Key 已有请求在执行（普通 1 并发；AstraUltra 允许父+1子共 2 并发）。",
+    meaning: "同一专属 Key 同时运行超过 3 并发上限，且 85 秒 FIFO 排队等待超时。",
     action: "等待上一条请求返回完毕或先停止旧任务再发送新请求。" },
   { signature: "auth_missing_or_invalid", layer: "member_policy", severity: "info", codes: [401, 403],
     title: "API Key 缺失或客户端配置有误 (401/403)",
@@ -319,9 +319,10 @@ function buildCircleRing(percent, toneClass, centerTop, centerBottom) {
 
 function buildSlotPips(activeCount, capacity = 5) {
   const count = clamp(Number(activeCount) || 0, 0, capacity);
+  const activeClass = count >= capacity ? "slot-pip is-active is-full" : count >= capacity - 1 ? "slot-pip is-active is-high" : "slot-pip is-active";
   const pips = el("span", "slot-pips");
   for (let i = 0; i < capacity; i += 1) {
-    pips.append(el("span", i < count ? "slot-pip is-active" : "slot-pip"));
+    pips.append(el("span", i < count ? activeClass : "slot-pip"));
   }
   return pips;
 }
@@ -492,7 +493,7 @@ function renderPersonalCabin() {
         el(
           "div",
           "onboarding-copy",
-          el("h3", "", "点击你的名字，锁定专属 $240 滚动额度"),
+          el("h3", "", "点击你的名字，锁定专属 $480 滚动额度"),
           el("p", "", "选择后浏览器会自动记住你的视角；随时可核对个人剩余额度、下一笔历史消费何时释放以及专属报错详情。")
         ),
         chips.childNodes.length ? chips : el("p", "muted", "暂无活跃成员 Key 记录。"),
@@ -570,7 +571,11 @@ function renderPersonalCabin() {
     errTile
   );
 
-  const cta = el("button", "btn subtle small", "在终端 / Codex / Claude 查此 Key 余量 →");
+  const clearViewBtn = el("button", "btn ghost small", "切换成员 / 公共视角");
+  clearViewBtn.type = "button";
+  clearViewBtn.addEventListener("click", () => selectMember(""));
+
+  const cta = el("button", "btn subtle small", "在终端 / Codex CLI 查此 Key 余量");
   cta.id = "personal-terminal-cta";
   cta.type = "button";
   cta.addEventListener("click", openTerminalModal);
@@ -578,7 +583,7 @@ function renderPersonalCabin() {
   body.replaceChildren(
     el("div", "personal-hero-row", ring, heroRight),
     statsGrid,
-    el("div", "personal-cta-row", cta)
+    el("div", "personal-cta-row", clearViewBtn, cta)
   );
 }
 
@@ -659,7 +664,8 @@ function renderPoolCabin() {
             "pool-account-id",
             el("span", "pool-account-name", `${acct.label}`),
             el("span", "badge tone-sky", (acct.plan || "pro").toUpperCase()),
-            el("span", `badge tone-${statusMeta.tone}`, statusMeta.label)
+            el("span", `badge tone-${statusMeta.tone}`, statusMeta.label),
+            acct.proxy_state === "configured" ? el("span", "badge tone-emerald", "美西独立专线") : null
           ),
           el("span", `pool-account-pct num tone-${win.tone}`, win.pctText)
         ),
@@ -1251,7 +1257,7 @@ function openMemberDrawer(keyItem) {
     el(
       "div",
       "drawer-kv-grid",
-      el("div", "acct-fact", el("span", "", "$240 剩余额度"), el("strong", "num", fmtCents(remCents))),
+      el("div", "acct-fact", el("span", "", "$480 剩余额度"), el("strong", "num", fmtCents(remCents))),
       el("div", "acct-fact", el("span", "", "7 天已用"), el("strong", "num", fmtCents(usedCents))),
       el("div", "acct-fact", el("span", "", "所属分组"), el("strong", "", keyItem.group_name || "全部分组（未限制）")),
       el("div", "acct-fact", el("span", "", "最近活跃"), el("strong", "", fmtRelativeAge(keyItem.last_used_at, nowSec))),
@@ -1314,7 +1320,7 @@ function renderAccountsView() {
         el(
           "div",
           "pool-account-top",
-          el("div", "pool-account-id", el("span", "pool-account-name", acct.label), el("span", "badge tone-sky", (acct.plan || "pro").toUpperCase()), el("span", `badge tone-${statusMeta.tone}`, statusMeta.label)),
+          el("div", "pool-account-id", el("span", "pool-account-name", acct.label), el("span", "badge tone-sky", (acct.plan || "pro").toUpperCase()), el("span", `badge tone-${statusMeta.tone}`, statusMeta.label), acct.proxy_state === "configured" ? el("span", "badge tone-emerald", "美西独立专线") : null),
           el("span", `pool-account-pct num tone-${win.tone}`, win.pctText)
         ),
         buildLinearMeter(win.pctNum, win.tone),
@@ -2135,11 +2141,38 @@ async function bootstrap() {
   byId("quota-reset-form").addEventListener("submit", handleQuotaReset);
   byId("drawer-close").addEventListener("click", () => { byId("drawer-root").hidden = true; });
   byId("drawer-backdrop").addEventListener("click", () => { byId("drawer-root").hidden = true; });
+  const VIEW_SHORTCUTS = ["overview", "errors", "keys", "accounts", "usage", "models", "speed"];
   window.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape") return;
-    if (!byId("terminal-modal").hidden) closeTerminalModal();
-    if (!byId("quota-reset-modal").hidden) closeQuotaResetModal();
-    if (!byId("drawer-root").hidden) byId("drawer-root").hidden = true;
+    if (!ev || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === "Escape") {
+      if (!byId("terminal-modal").hidden) closeTerminalModal();
+      if (!byId("quota-reset-modal").hidden) closeQuotaResetModal();
+      if (!byId("drawer-root").hidden) byId("drawer-root").hidden = true;
+      return;
+    }
+    if (byId("app-shell").hidden) return;
+    const tag = (ev.target && ev.target.tagName ? String(ev.target.tagName).toUpperCase() : "");
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable)) {
+      return;
+    }
+    if (ev.key >= "1" && ev.key <= "7") {
+      const nextView = VIEW_SHORTCUTS[Number(ev.key) - 1];
+      if (nextView) setView(nextView);
+      return;
+    }
+    if (ev.key === "/") {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      const targetId = activeView === "errors" ? "failure-search"
+        : activeView === "keys" ? "key-search"
+        : activeView === "models" ? "model-search"
+        : "global-member-select";
+      const targetEl = byId(targetId);
+      if (targetEl && typeof targetEl.focus === "function") targetEl.focus();
+      return;
+    }
+    if (ev.key === "r" || ev.key === "R") {
+      loadDashboard(false);
+    }
   });
   window.addEventListener("hashchange", () => {
     const hashView = (location.hash || "").replace(/^#/, "");

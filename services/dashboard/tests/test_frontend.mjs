@@ -87,13 +87,14 @@ function setup(fetchImpl = () => { throw new Error("Unexpected network request")
     setItem: (k, v) => store.set(k, String(v)),
     removeItem: (k) => store.delete(k),
   };
+  const windowListeners = {};
   const context = vm.createContext({
     __DASHBOARD_TEST__: true,
     document,
     location,
     localStorage,
     history: { replaceState: (_, __, hash) => { location.hash = hash; } },
-    window: { addEventListener() {} },
+    window: { addEventListener(name, fn) { windowListeners[name] = fn; } },
     setInterval() { return 1; },
     clearInterval() {},
     fetch: fetchImpl,
@@ -104,7 +105,7 @@ function setup(fetchImpl = () => { throw new Error("Unexpected network request")
     Error,
   });
   vm.runInContext(script, context);
-  return { context, elements, nav, periods, location, store };
+  return { context, elements, nav, periods, location, store, windowListeners };
 }
 
 const usage = (tokens) => ({
@@ -458,3 +459,37 @@ test("quota reset modal validates password case-sensitively via API without leak
   assert.equal(elements.get("quota-reset-modal").hidden, true);
 });
 
+test("truthful $480 / 3-concurrency rules, proxy isolation badge, and keyboard shortcuts", async () => {
+  assert.ok(!html.includes("$240"), "index.html must not contain stale $240 copy");
+  assert.ok(!html.includes("普通 1 并发"), "index.html must not contain stale 1-concurrency copy");
+  assert.ok(!html.includes("60 秒快照同步"), "index.html must not contain stale 60s sync copy");
+  assert.ok(!script.includes("$240"), "app.js must not contain stale $240 copy");
+
+  const { context, elements, windowListeners } = setup(async (path) => {
+    if (path === "/api/dashboard/bootstrap") return { ok: false, status: 401 };
+    return { ok: true, json: async () => ({}) };
+  });
+  await vm.runInContext("bootstrap()", context);
+  elements.get("app-shell").hidden = false;
+  elements.get("login-panel").hidden = true;
+  const fixtureWithProxy = structuredClone(fixture);
+  fixtureWithProxy.accounts[0].proxy_state = "configured";
+  vm.runInContext(`snapshot = ${JSON.stringify(fixtureWithProxy)}; renderActiveView();`, context);
+
+  assert.match(elements.get("pool-cabin-body").textContent, /美西独立专线/);
+
+  // Press "3" -> switch to keys view
+  windowListeners.keydown({ key: "3", target: { tagName: "BODY" } });
+  assert.equal(elements.get("view-keys").hidden, false);
+  assert.equal(elements.get("view-overview").hidden, true);
+
+  // Typing inside INPUT must NOT trigger view switch
+  windowListeners.keydown({ key: "1", target: { tagName: "INPUT" } });
+  assert.equal(elements.get("view-keys").hidden, false);
+
+  // Escape closes open terminal modal
+  vm.runInContext("openTerminalModal();", context);
+  assert.equal(elements.get("terminal-modal").hidden, false);
+  windowListeners.keydown({ key: "Escape", target: { tagName: "BODY" } });
+  assert.equal(elements.get("terminal-modal").hidden, true);
+});
