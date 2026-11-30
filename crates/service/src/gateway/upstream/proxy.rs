@@ -493,13 +493,24 @@ fn record_concurrency_gate_rejection(
     );
 }
 
+const DEFAULT_KEY_MAX_CONCURRENCY: usize = 3;
+
+fn key_max_concurrency() -> usize {
+    std::env::var("CODEXMANAGER_KEY_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.clamp(1, 32))
+        .unwrap_or(DEFAULT_KEY_MAX_CONCURRENCY)
+}
+
 fn key_concurrency_wait_timeout() -> Duration {
     std::env::var("CODEXMANAGER_KEY_CONCURRENCY_WAIT_SECS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|secs| secs.clamp(5, 180))
         .map(Duration::from_secs)
-        .unwrap_or_else(|| Duration::from_secs(60))
+        .unwrap_or_else(|| Duration::from_secs(85))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1513,15 +1524,15 @@ pub(in super::super) fn proxy_validated_request(
     let _key_concurrency_guard = if context.is_control_request() {
         None
     } else {
-        let is_ultra = context.is_ultra_request();
-        let ultra_subagent = is_ultra
-            && (incoming_headers.subagent().is_some()
-                || incoming_headers.parent_thread_id().is_some());
-        let max_active = if is_ultra { 2 } else { 1 };
+        let base_limit = key_max_concurrency();
+        let max_active = if context.is_ultra_request() {
+            base_limit.max(2)
+        } else {
+            base_limit
+        };
         match crate::gateway::key_gate::acquire_key_concurrency(
             key_id.as_str(),
             max_active,
-            ultra_subagent,
             key_concurrency_wait_timeout(),
         ) {
             Some(guard) => Some(guard),

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codexmanager_core::storage::now_ts;
 
@@ -20,20 +20,11 @@ struct KeyGateTable {
 
 static KEY_GATES: OnceLock<Mutex<KeyGateTable>> = OnceLock::new();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyGateRole {
-    Normal,
-    UltraParent,
-    UltraChild,
-}
-
 #[derive(Default)]
 struct KeyGateState {
     active: usize,
-    /// 0 = idle, 1 = normal, 2 = ultra.
-    mode: u8,
-    parent_active: bool,
-    child_active: bool,
+    next_ticket: u64,
+    waiters: VecDeque<u64>,
 }
 
 struct KeyGateLock {
@@ -52,7 +43,6 @@ impl KeyGateLock {
 
 pub(crate) struct KeyConcurrencyGuard {
     lock: Arc<KeyGateLock>,
-    role: KeyGateRole,
 }
 
 impl Drop for KeyConcurrencyGuard {
@@ -62,16 +52,11 @@ impl Drop for KeyConcurrencyGuard {
             Err(poisoned) => poisoned.into_inner(),
         };
         state.active = state.active.saturating_sub(1);
-        match self.role {
-            KeyGateRole::UltraParent => state.parent_active = false,
-            KeyGateRole::UltraChild => state.child_active = false,
-            KeyGateRole::Normal => {}
-        }
-        if state.active == 0 {
-            *state = KeyGateState::default();
-        }
+        let has_waiters = !state.waiters.is_empty();
         drop(state);
-        self.lock.available.notify_all();
+        if has_waiters {
+            self.lock.available.notify_all();
+        }
     }
 }
 
@@ -99,77 +84,66 @@ fn key_gate(key_id: &str) -> Arc<KeyGateLock> {
     entry.lock.clone()
 }
 
-fn can_enter(state: &KeyGateState, max_active: usize, is_subagent: bool) -> bool {
-    if max_active <= 1 {
-        return state.active == 0;
-    }
-    if state.active == 0 {
-        return true;
-    }
-    if state.mode != 2 {
-        return false;
-    }
-    if is_subagent {
-        state.parent_active && !state.child_active
-    } else {
-        false
-    }
-}
-
-/// Acquire one key-level concurrency slot.
+/// Acquire one key-level concurrency slot in strict FIFO order.
 ///
-/// Normal requests are exclusive (`max_active = 1`). Astra Ultra requests use
-/// `max_active = 2`, but only one parent and one child may overlap; a second
-/// parent or a second child waits. This keeps a single Ultra turn from turning
-/// into two independent parent turns while still allowing one subagent to run
-/// alongside its parent.
+/// Allows up to `max_active` concurrent requests per API key regardless of
+/// parent/subagent role. When all slots are occupied or waiters are already
+/// queued, arrivals enqueue a ticket and wait in FIFO order to prevent
+/// barging and starvation.
 pub(crate) fn acquire_key_concurrency(
     key_id: &str,
     max_active: usize,
-    is_subagent: bool,
     timeout: Duration,
 ) -> Option<KeyConcurrencyGuard> {
     if key_id.trim().is_empty() {
         return None;
     }
     let max_active = max_active.max(1);
-    let role = if max_active <= 1 {
-        KeyGateRole::Normal
-    } else if is_subagent {
-        KeyGateRole::UltraChild
-    } else {
-        KeyGateRole::UltraParent
-    };
     let lock = key_gate(key_id);
     let mut state = match lock.state.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if !can_enter(&state, max_active, is_subagent) {
-        let (next, _) = match lock
-            .available
-            .wait_timeout_while(state, timeout, |state| {
-                !can_enter(state, max_active, is_subagent)
-            }) {
-            Ok(result) => result,
-            Err(poisoned) => poisoned.into_inner(),
+    // Fast path only when no waiters are queued (prevents barging ahead of FIFO waiters).
+    if state.waiters.is_empty() && state.active < max_active {
+        state.active += 1;
+        drop(state);
+        return Some(KeyConcurrencyGuard { lock });
+    }
+    let ticket = state.next_ticket;
+    state.next_ticket = state.next_ticket.wrapping_add(1);
+    state.waiters.push_back(ticket);
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if state.waiters.front() == Some(&ticket) && state.active < max_active {
+            state.waiters.pop_front();
+            state.active += 1;
+            let wake_more = state.active < max_active && !state.waiters.is_empty();
+            drop(state);
+            if wake_more {
+                lock.available.notify_all();
+            }
+            return Some(KeyConcurrencyGuard { lock });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(pos) = state.waiters.iter().position(|queued| *queued == ticket) {
+                state.waiters.remove(pos);
+            }
+            let wake_more = state.active < max_active && !state.waiters.is_empty();
+            drop(state);
+            if wake_more {
+                lock.available.notify_all();
+            }
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        state = match lock.available.wait_timeout(state, remaining) {
+            Ok((guard, _)) => guard,
+            Err(poisoned) => poisoned.into_inner().0,
         };
-        state = next;
     }
-    if !can_enter(&state, max_active, is_subagent) {
-        return None;
-    }
-    if state.active == 0 {
-        state.mode = if max_active <= 1 { 1 } else { 2 };
-    }
-    match role {
-        KeyGateRole::UltraParent => state.parent_active = true,
-        KeyGateRole::UltraChild => state.child_active = true,
-        KeyGateRole::Normal => {}
-    }
-    state.active += 1;
-    drop(state);
-    Some(KeyConcurrencyGuard { lock, role })
 }
 
 #[cfg(test)]
@@ -178,62 +152,134 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    #[test]
-    fn normal_request_is_exclusive_per_key() {
-        let first = acquire_key_concurrency("key-a", 1, false, Duration::from_millis(50))
-            .expect("first slot");
-        assert!(
-            acquire_key_concurrency("key-a", 1, false, Duration::from_millis(10)).is_none()
+    fn wait_for_queued_count(key_id: &str, expected: usize) {
+        let lock = key_gate(key_id);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let len = lock.state.lock().unwrap().waiters.len();
+            if len == expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "timed out waiting for {expected} queued waiters on {key_id}, saw {}",
+            lock.state.lock().unwrap().waiters.len()
         );
+    }
+
+    #[test]
+    fn single_slot_is_exclusive_per_key() {
+        let first = acquire_key_concurrency("key-single-a", 1, Duration::from_millis(50))
+            .expect("first slot");
+        assert!(acquire_key_concurrency("key-single-a", 1, Duration::from_millis(10)).is_none());
         drop(first);
-        assert!(
-            acquire_key_concurrency("key-a", 1, false, Duration::from_millis(10)).is_some()
-        );
+        assert!(acquire_key_concurrency("key-single-a", 1, Duration::from_millis(10)).is_some());
     }
 
     #[test]
-    fn ultra_parent_and_one_child_can_overlap() {
-        let parent = acquire_key_concurrency("key-b", 2, false, Duration::from_millis(50))
-            .expect("parent slot");
-        let child = acquire_key_concurrency("key-b", 2, true, Duration::from_millis(50))
-            .expect("child slot");
+    fn multi_slot_allows_configured_parallelism_for_any_request() {
+        let g1 = acquire_key_concurrency("key-multi-3", 3, Duration::from_millis(50))
+            .expect("slot 1");
+        let g2 = acquire_key_concurrency("key-multi-3", 3, Duration::from_millis(50))
+            .expect("slot 2");
+        let g3 = acquire_key_concurrency("key-multi-3", 3, Duration::from_millis(50))
+            .expect("slot 3");
         assert!(
-            acquire_key_concurrency("key-b", 2, false, Duration::from_millis(10)).is_none(),
-            "second parent must wait"
+            acquire_key_concurrency("key-multi-3", 3, Duration::from_millis(20)).is_none(),
+            "4th concurrent request must wait when max_active=3"
         );
-        assert!(
-            acquire_key_concurrency("key-b", 2, true, Duration::from_millis(10)).is_none(),
-            "second child must wait"
-        );
-        drop(parent);
-        drop(child);
+        drop(g2);
+        let g4 = acquire_key_concurrency("key-multi-3", 3, Duration::from_millis(50))
+            .expect("slot 4 after release");
+        drop(g1);
+        drop(g3);
+        drop(g4);
     }
 
     #[test]
-    fn normal_and_ultra_do_not_share_a_key() {
-        let normal = acquire_key_concurrency("key-d", 1, false, Duration::from_millis(50))
-            .expect("normal slot");
-        assert!(
-            acquire_key_concurrency("key-d", 2, false, Duration::from_millis(10)).is_none()
-        );
-        drop(normal);
-        assert!(
-            acquire_key_concurrency("key-d", 2, false, Duration::from_millis(10)).is_some()
-        );
-    }
+    fn waiters_acquire_in_strict_fifo_order_without_barging() {
+        let key = "key-fifo-strict";
+        let initial = acquire_key_concurrency(key, 1, Duration::from_millis(50))
+            .expect("initial slot");
+        let (order_tx, order_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel();
 
-    #[test]
-    fn waiting_request_wakes_when_slot_is_released() {
-        let first = acquire_key_concurrency("key-c", 1, false, Duration::from_millis(50))
-            .expect("first slot");
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let guard = acquire_key_concurrency("key-c", 1, false, Duration::from_secs(1));
-            tx.send(guard.is_some()).unwrap();
+        let tx_a = order_tx.clone();
+        let handle_a = thread::spawn(move || {
+            let guard = acquire_key_concurrency(key, 1, Duration::from_secs(2))
+                .expect("waiter A should acquire");
+            tx_a.send("A").unwrap();
+            a_release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             drop(guard);
         });
-        thread::sleep(Duration::from_millis(20));
-        drop(first);
-        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        wait_for_queued_count(key, 1);
+
+        let tx_b = order_tx.clone();
+        let handle_b = thread::spawn(move || {
+            let guard = acquire_key_concurrency(key, 1, Duration::from_secs(2))
+                .expect("waiter B should acquire");
+            tx_b.send("B").unwrap();
+            thread::sleep(Duration::from_millis(15));
+            drop(guard);
+        });
+        wait_for_queued_count(key, 2);
+
+        // Release initial slot; A must wake first while B remains queued.
+        drop(initial);
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "A");
+        wait_for_queued_count(key, 1);
+
+        // Spawn late contender C while A holds the slot and B is waiting; C must queue behind B.
+        let tx_c = order_tx;
+        let handle_c = thread::spawn(move || {
+            let guard = acquire_key_concurrency(key, 1, Duration::from_secs(2))
+                .expect("contender C should acquire");
+            tx_c.send("C").unwrap();
+            drop(guard);
+        });
+        wait_for_queued_count(key, 2);
+
+        // Release A; B must acquire before C (no barging).
+        a_release_tx.send(()).unwrap();
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "B");
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "C");
+
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+        handle_c.join().unwrap();
+    }
+
+    #[test]
+    fn timed_out_front_waiter_promotes_next_waiter() {
+        let key = "key-timeout-promote";
+        let initial = acquire_key_concurrency(key, 1, Duration::from_millis(50))
+            .expect("initial slot");
+        let (a_tx, a_rx) = mpsc::channel();
+        let (b_tx, b_rx) = mpsc::channel();
+
+        let handle_a = thread::spawn(move || {
+            let acquired = acquire_key_concurrency(key, 1, Duration::from_millis(30)).is_some();
+            a_tx.send(acquired).unwrap();
+        });
+        wait_for_queued_count(key, 1);
+
+        let handle_b = thread::spawn(move || {
+            let guard = acquire_key_concurrency(key, 1, Duration::from_secs(2));
+            b_tx.send(guard.is_some()).unwrap();
+            drop(guard);
+        });
+        wait_for_queued_count(key, 2);
+
+        // Wait for front waiter A to time out and drop out of queue.
+        assert!(!a_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        wait_for_queued_count(key, 1);
+
+        // Now release initial slot; B is promoted to front and must acquire immediately.
+        drop(initial);
+        assert!(b_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
     }
 }
