@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
-  <meta name="theme-color" content="#07090e">
-  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" id="meta-theme-color" content="#f6f6f4">
+  <meta name="color-scheme" content="light dark">
   <title>Team AI Gate · 算力与健康观测台</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
@@ -14,24 +14,30 @@
 <body>
   <section id="login-panel" class="login-page">
     <div class="login-backdrop" aria-hidden="true"></div>
+    <div class="login-topbar">
+      <div class="brand-lockup compact">
+        <span class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="18" height="18">
+            <rect x="4" y="4" width="20" height="20" rx="5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M9.5 17.5 L14 9 L18.5 17.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="14" cy="17.5" r="1.6" fill="currentColor"/>
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <strong>Team AI Gate</strong>
+          <span>HPC + AI 团队算力观测台</span>
+        </div>
+      </div>
+      <div class="login-topbar-actions">
+        <span class="policy-ribbon mono">$480 / 7D · 3 并发排队 · 3× 美西专线</span>
+        <button type="button" id="login-theme-toggle" class="btn subtle small theme-btn" aria-label="切换浅色或深色主题" aria-pressed="false">深色</button>
+      </div>
+    </div>
+
     <div class="login-shell">
       <div class="login-editorial">
-        <div class="brand-lockup">
-          <span class="brand-emblem" aria-hidden="true">
-            <svg viewBox="0 0 28 28" width="22" height="22">
-              <circle cx="14" cy="14" r="10.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
-              <path d="M9 17.5 L14 8.5 L19 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-              <circle cx="14" cy="17.5" r="1.8" fill="currentColor"/>
-            </svg>
-          </span>
-          <div class="brand-copy">
-            <strong>Team AI Gate</strong>
-            <span>HPC + AI 团队算力观测台</span>
-          </div>
-        </div>
-
         <h1>个人额度、共享号池与每日故障归因</h1>
-        <p class="login-lede">面向研发团队的只读调度观测台。实时核对个人 $480 滚动 7 天余量与下一次释放窗口，掌控 3 个独立美西专线 GPT Pro 账号并发水位，并按层级拆解每日异常请求。</p>
+        <p class="login-lede">面向研发团队的只读调度观测台。实时核对个人 $480 滚动 7 天余量与下次释放窗口，掌控 3 个美西独立专线 GPT Pro 账号并发水位，并按层级拆解每日异常请求。</p>
 
         <div class="login-pillars">
           <div class="login-pillar">
@@ -94,25 +100,51 @@
   </section>
 
   <div id="app-shell" class="app-shell" hidden>
-    <aside class="sidebar" id="sidebar">
-      <div class="sidebar-top">
-        <div class="brand-lockup compact">
-          <span class="brand-emblem" aria-hidden="true">
-            <svg viewBox="0 0 28 28" width="20" height="20">
-              <circle cx="14" cy="14" r="10.5" fill="none" stroke="currentColor" stroke-width="1.7"/>
-              <path d="M9 17.5 L14 8.5 L19 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-              <circle cx="14" cy="17.5" r="1.8" fill="currentColor"/>
-            </svg>
-          </span>
-          <div class="brand-copy">
-            <strong>Team AI Gate</strong>
-            <span>调度观测台</span>
+    <header class="command-header">
+      <div class="command-bar-wrap">
+        <div class="command-bar">
+          <div class="command-brand">
+            <div class="brand-lockup compact">
+              <span class="brand-emblem" aria-hidden="true">
+                <svg viewBox="0 0 28 28" width="18" height="18">
+                  <rect x="4" y="4" width="20" height="20" rx="5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M9.5 17.5 L14 9 L18.5 17.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                  <circle cx="14" cy="17.5" r="1.6" fill="currentColor"/>
+                </svg>
+              </span>
+              <div class="brand-copy">
+                <strong>Team AI Gate</strong>
+                <span>算力调度观测台</span>
+              </div>
+            </div>
+            <span class="policy-ribbon">周上限 $480 · 3并发排队 · 3×美西专线</span>
+          </div>
+
+          <div class="topbar-controls">
+            <div class="live-chip" id="live-chip" title="每 5 秒同步网关实时并发与账号池状态">
+              <span class="live-dot" id="live-dot" aria-hidden="true"></span>
+              <span class="live-text" id="live-summary">实时并发 — / 15</span>
+            </div>
+
+            <label class="perspective-wrap" for="global-member-select">
+              <span class="perspective-label">视角</span>
+              <select id="global-member-select" aria-label="选择个人成员视角">
+                <option value="">全队公共视角（请选择姓名）</option>
+              </select>
+            </label>
+
+            <span class="freshness-pill" id="freshness-pill">同步中…</span>
+            <button type="button" class="btn subtle" id="terminal-guide-button">终端查余量</button>
+            <button type="button" class="btn subtle theme-btn" id="theme-toggle-button" aria-label="切换浅色或深色主题" aria-pressed="false">深色</button>
+            <button type="button" class="btn subtle" id="refresh-button">刷新</button>
+            <button type="button" class="btn ghost" id="logout-button">退出</button>
           </div>
         </div>
+      </div>
 
-        <nav class="nav-list" aria-label="主导航">
-          <div class="nav-group">
-            <p class="nav-group-label">核心观测</p>
+      <div class="command-nav-wrap">
+        <div class="command-nav-bar">
+          <nav class="nav-list" aria-label="主导航">
             <button type="button" class="nav-item is-active" data-view="overview">
               <span class="nav-icon" data-icon="overview" aria-hidden="true"></span>
               <span class="nav-label">概览总舱</span>
@@ -120,83 +152,47 @@
             </button>
             <button type="button" class="nav-item" data-view="errors">
               <span class="nav-icon" data-icon="errors" aria-hidden="true"></span>
-              <span class="nav-label">每日报错诊断</span>
+              <span class="nav-label">报错诊断</span>
               <span class="nav-badge" id="nav-errors-badge" hidden>0</span>
               <kbd class="nav-kbd" aria-hidden="true">2</kbd>
             </button>
             <button type="button" class="nav-item" data-view="keys">
               <span class="nav-icon" data-icon="keys" aria-hidden="true"></span>
-              <span class="nav-label">成员与额度</span>
+              <span class="nav-label">成员额度</span>
               <kbd class="nav-kbd" aria-hidden="true">3</kbd>
             </button>
             <button type="button" class="nav-item" data-view="accounts">
               <span class="nav-icon" data-icon="accounts" aria-hidden="true"></span>
-              <span class="nav-label">GPT 号池明细</span>
+              <span class="nav-label">GPT 号池</span>
               <kbd class="nav-kbd" aria-hidden="true">4</kbd>
             </button>
-          </div>
-
-          <div class="nav-group">
-            <p class="nav-group-label">深度分析</p>
             <button type="button" class="nav-item" data-view="usage">
               <span class="nav-icon" data-icon="usage" aria-hidden="true"></span>
-              <span class="nav-label">团队用量与分组</span>
+              <span class="nav-label">用量分组</span>
               <kbd class="nav-kbd" aria-hidden="true">5</kbd>
             </button>
             <button type="button" class="nav-item" data-view="models">
               <span class="nav-icon" data-icon="models" aria-hidden="true"></span>
-              <span class="nav-label">模型气象与价格</span>
+              <span class="nav-label">模型目录</span>
               <kbd class="nav-kbd" aria-hidden="true">6</kbd>
             </button>
             <button type="button" class="nav-item" data-view="speed">
               <span class="nav-icon" data-icon="speed" aria-hidden="true"></span>
-              <span class="nav-label">推理速度与测速</span>
+              <span class="nav-label">推理测速</span>
               <kbd class="nav-kbd" aria-hidden="true">7</kbd>
             </button>
-          </div>
-        </nav>
-      </div>
+          </nav>
 
-      <div class="sidebar-bottom">
-        <div class="rules-card">
-          <p class="rules-heading">当前调度策略</p>
-          <ul class="rules-list">
-            <li><strong>个人周上限</strong><span class="num">$480 / 滚动 7 天</span></li>
-            <li><strong>单人并发</strong><span class="num">3 并发 · 85s FIFO 排队</span></li>
-            <li><strong>共享号池</strong><span class="num">3 × Pro (5路/号 · 美西独立)</span></li>
-            <li><strong>快捷键</strong><span><kbd class="inline-kbd">1-7</kbd> 视图 · <kbd class="inline-kbd">/</kbd> 搜索 · <kbd class="inline-kbd">R</kbd> 刷新</span></li>
-          </ul>
+          <div class="command-context">
+            <span class="sr-only" id="topbar-eyebrow">OBSERVATORY</span>
+            <h1 class="topbar-title" id="topbar-title">团队调度概览</h1>
+            <span class="kbd-hint"><kbd class="inline-kbd">1-7</kbd> 视图 · <kbd class="inline-kbd">/</kbd> 搜索 · <kbd class="inline-kbd">T</kbd> 主题 · <kbd class="inline-kbd">R</kbd> 刷新</span>
+          </div>
         </div>
       </div>
-    </aside>
+    </header>
 
     <div class="workspace">
-      <header class="topbar">
-        <div class="topbar-left">
-          <p class="eyebrow" id="topbar-eyebrow">OBSERVATORY · OVERVIEW</p>
-          <h1 class="topbar-title" id="topbar-title">团队调度概览</h1>
-        </div>
-
-        <div class="topbar-controls">
-          <div class="live-chip" id="live-chip" title="每 5 秒同步网关实时并发与账号池状态">
-            <span class="live-dot" id="live-dot" aria-hidden="true"></span>
-            <span class="live-text" id="live-summary">实时并发 — / 15</span>
-          </div>
-
-          <label class="perspective-wrap" for="global-member-select">
-            <span class="perspective-label">我的视角</span>
-            <select id="global-member-select" aria-label="选择个人成员视角">
-              <option value="">全队公共视角（请选择姓名）</option>
-            </select>
-          </label>
-
-          <span class="freshness-pill" id="freshness-pill">同步中…</span>
-          <button type="button" class="btn subtle" id="terminal-guide-button">终端查余量</button>
-          <button type="button" class="btn subtle" id="refresh-button">刷新</button>
-          <button type="button" class="btn ghost" id="logout-button">退出</button>
-        </div>
-      </header>
-
       <div id="stale-banner" class="alert-banner warning" hidden>
         <span class="alert-dot" aria-hidden="true"></span>
         <span id="stale-banner-text">快照数据同步略微延迟，当前显示最近一次已落盘状态。</span>
@@ -205,7 +201,10 @@
       <main class="canvas">
         <!-- VIEW 1: OVERVIEW -->
         <section id="view-overview" class="view">
-          <!-- Hero Dual Cabins: Pillar 1 Personal Quota + Pillar 2 Shared GPT Pool -->
+          <!-- Band 1: Unified 5-Cell Swiss Telemetry Ledger -->
+          <div class="pulse-strip" id="pulse-strip"></div>
+
+          <!-- Band 2: Asymmetric 5:7 Hero Bento Grid (Personal Quota Instrument + Shared GPT Pool Matrix) -->
           <div class="hero-dual-grid">
             <article class="card cabin-card personal-cabin" id="personal-cabin">
               <div class="card-head">
@@ -236,10 +235,7 @@
             </article>
           </div>
 
-          <!-- Global System Pulse Strip -->
-          <div class="pulse-strip" id="pulse-strip"></div>
-
-          <!-- Interactive 14-Day Health Trend + Model Weather Board -->
+          <!-- Band 3: Asymmetric 7:5 Analytics Bento (14-Day Health Chart + Model Live Weather) -->
           <div class="observatory-split">
             <article class="card">
               <div class="card-head">
@@ -269,7 +265,7 @@
             </article>
           </div>
 
-          <!-- Pillar 3 Preview: Daily Errors & Meanings Digest -->
+          <!-- Band 4: Daily Errors & Meanings Digest -->
           <article class="card">
             <div class="card-head wrap-head">
               <div>
@@ -390,7 +386,7 @@
                     <th>成员 / Key</th>
                     <th>状态与分组</th>
                     <th>$480 滚动 7 天剩余 / 已用</th>
-                    <th>下次额度释放</th>
+                    <th class="num">下次额度释放</th>
                     <th class="num">今日请求</th>
                     <th class="num">近 7 天用量</th>
                     <th>操作</th>
@@ -594,7 +590,7 @@
     <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
       <div class="drawer-head">
         <div>
-          <p class="eyebrow" id="drawer-eyebrow">MEMBER TELEMETRY</p>
+          <p class="sr-only" id="drawer-eyebrow">MEMBER TELEMETRY</p>
           <h2 id="drawer-title">成员详情</h2>
         </div>
         <button type="button" class="btn subtle" id="drawer-close" aria-label="关闭">关闭</button>
@@ -644,3 +640,4 @@
   </div>
 </body>
 </html>
+

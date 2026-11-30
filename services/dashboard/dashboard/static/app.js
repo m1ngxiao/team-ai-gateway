@@ -1,11 +1,13 @@
 "use strict";
 
 /* --------------------------------------------------------------------------
- * Team AI Gate · Precision Editorial Observatory (CSP-Strict, Zero-innerHTML)
+ * Team AI Gate · Swiss Light Engineering Observatory (CSP-Strict, Dual Theme, Zero-innerHTML)
  * -------------------------------------------------------------------------- */
 
 const STORAGE_MEMBER_KEY = "stats_selected_member_key_id";
 const STORAGE_ERROR_LAYER = "stats_selected_error_layer";
+const STORAGE_THEME_KEY = "stats_theme_mode";
+let activeTheme = "light";
 const DEFAULT_TERMINAL_ORIGINS = {
   public: { label: "公网入口 (api.example.com)", url: "https://api.example.com" },
   intranet: { label: "内网直连 (127.0.0.1:48760)", url: "http://127.0.0.1:48760" },
@@ -190,6 +192,51 @@ function writeStorage(key, value) {
   }
 }
 
+function buildThemeIcon(mode) {
+  if (mode === "dark") {
+    return svgEl(
+      "svg",
+      { viewBox: "0 0 24 24", width: 15, height: 15, fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+      svgEl("circle", { cx: 12, cy: 12, r: 4 }),
+      svgEl("path", { d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" })
+    );
+  }
+  return svgEl(
+    "svg",
+    { viewBox: "0 0 24 24", width: 15, height: 15, fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+    svgEl("path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" })
+  );
+}
+
+function renderThemeToggleButton(btn, mode) {
+  if (!btn) return;
+  const nextLabel = mode === "dark" ? "浅色" : "深色";
+  btn.replaceChildren(buildThemeIcon(mode), el("span", "", nextLabel));
+  btn.setAttribute("aria-pressed", String(mode === "dark"));
+  btn.setAttribute("title", mode === "dark" ? "切换为瑞士浅色模式 (快捷键 T)" : "切换为曜石深色模式 (快捷键 T)");
+}
+
+function applyTheme(mode, { persist = true } = {}) {
+  activeTheme = mode === "dark" ? "dark" : "light";
+  if (typeof document !== "undefined" && document.documentElement) {
+    if (document.documentElement.dataset) document.documentElement.dataset.theme = activeTheme;
+    if (typeof document.documentElement.setAttribute === "function") {
+      document.documentElement.setAttribute("data-theme", activeTheme);
+    }
+  }
+  const metaColor = byId("meta-theme-color");
+  if (metaColor && typeof metaColor.setAttribute === "function") {
+    metaColor.setAttribute("content", activeTheme === "dark" ? "#0b0d11" : "#f6f6f4");
+  }
+  renderThemeToggleButton(byId("theme-toggle-button"), activeTheme);
+  renderThemeToggleButton(byId("login-theme-toggle"), activeTheme);
+  if (persist) writeStorage(STORAGE_THEME_KEY, activeTheme);
+}
+
+function toggleTheme() {
+  applyTheme(activeTheme === "dark" ? "light" : "dark");
+}
+
 function fmtInt(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
   return Math.round(Number(value)).toLocaleString("en-US");
@@ -285,8 +332,11 @@ function buildLinearMeter(percent, toneClass) {
   return svgEl(
     "svg",
     { class: "meter-svg", viewBox: "0 0 240 8", preserveAspectRatio: "none", "aria-hidden": "true" },
-    svgEl("rect", { class: "meter-track", x: 0, y: 0, width: 240, height: 8, rx: 4 }),
-    svgEl("rect", { class: `meter-fill tone-${toneClass}`, x: 0, y: 0, width: fillW, height: 8, rx: 4 })
+    svgEl("rect", { class: "meter-track", x: 0, y: 0, width: 240, height: 8, rx: 3 }),
+    svgEl("rect", { class: `meter-fill tone-${toneClass}`, x: 0, y: 0, width: fillW, height: 8, rx: 3 }),
+    svgEl("line", { class: "meter-tick", x1: 60, y1: 0, x2: 60, y2: 8 }),
+    svgEl("line", { class: "meter-tick", x1: 120, y1: 0, x2: 120, y2: 8 }),
+    svgEl("line", { class: "meter-tick", x1: 180, y1: 0, x2: 180, y2: 8 })
   );
 }
 
@@ -2070,7 +2120,12 @@ async function handleQuotaReset(ev) {
 
 async function bootstrap() {
   selectedKeyId = readStorage(STORAGE_MEMBER_KEY, "");
+  applyTheme(readStorage(STORAGE_THEME_KEY, "light"), { persist: false });
   renderNavIcons();
+  const themeBtn = byId("theme-toggle-button");
+  if (themeBtn) themeBtn.addEventListener("click", toggleTheme);
+  const loginThemeBtn = byId("login-theme-toggle");
+  if (loginThemeBtn) loginThemeBtn.addEventListener("click", toggleTheme);
   byId("login-form").addEventListener("submit", handleLogin);
   byId("logout-button").addEventListener("click", handleLogout);
   byId("refresh-button").addEventListener("click", () => { loadDashboard(); loadLive(); });
@@ -2150,11 +2205,15 @@ async function bootstrap() {
       if (!byId("drawer-root").hidden) byId("drawer-root").hidden = true;
       return;
     }
-    if (byId("app-shell").hidden) return;
     const tag = (ev.target && ev.target.tagName ? String(ev.target.tagName).toUpperCase() : "");
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable)) {
       return;
     }
+    if (ev.key === "t" || ev.key === "T") {
+      toggleTheme();
+      return;
+    }
+    if (byId("app-shell").hidden) return;
     if (ev.key >= "1" && ev.key <= "7") {
       const nextView = VIEW_SHORTCUTS[Number(ev.key) - 1];
       if (nextView) setView(nextView);

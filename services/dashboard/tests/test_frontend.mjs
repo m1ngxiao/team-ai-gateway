@@ -72,6 +72,7 @@ function setup(fetchImpl = () => { throw new Error("Unexpected network request")
   );
   const document = {
     hidden: false,
+    documentElement: new Element("html"),
     getElementById: (id) => {
       assert.ok(elements.has(id), "Missing HTML element: " + id);
       return elements.get(id);
@@ -105,7 +106,7 @@ function setup(fetchImpl = () => { throw new Error("Unexpected network request")
     Error,
   });
   vm.runInContext(script, context);
-  return { context, elements, nav, periods, location, store, windowListeners };
+  return { context, document, elements, nav, periods, location, store, windowListeners };
 }
 
 const usage = (tokens) => ({
@@ -277,14 +278,21 @@ const fixture = {
   speed: { samples: 120, output_tokens: 90000, e2e_p50: 15.2, e2e_p90: 26.1, decode_p50: 20.5, decode_p90: 31.4, models: [{ model: "gpt-6-astra", samples: 120, output_tokens: 90000, e2e_p50: 15.2, e2e_p90: 26.1, decode_p50: 20.5, decode_p90: 31.4 }] },
 };
 
-test("strict CSP invariants: no inline style, no innerHTML, no external CDN URLs", () => {
+test("strict CSP invariants: no inline style/script, no innerHTML, no data-image URI, dual light/dark select styling", () => {
   assert.ok(!/style\s*=/.test(html), "index.html must contain zero inline style attributes");
+  assert.ok(!/<script(?![^>]*\bsrc=)[\s>]/i.test(html), "index.html must contain zero inline scripts");
   assert.ok(!/https?:\/\/(fonts|cdn|unpkg|jsdelivr)/.test(html), "index.html must not load external CDNs");
+  assert.ok(!css.includes("data:image/"), "app.css must not use data:image URIs under img-src 'self'");
   assert.ok(!script.includes(".innerHTML"), "app.js must not reference innerHTML");
   assert.ok(!script.includes("/api/rpc") && !script.includes("clipboard"), "app.js stays read-only");
-  assert.match(html, /<meta\s+name="color-scheme"\s+content="dark">/);
-  assert.match(css, /:root\s*\{[\s\S]*?color-scheme:\s*dark;/);
-  assert.match(css, /select\s+option[\s\S]*?background-color:\s*#101624;[\s\S]*?color:\s*#f1f5f9;/);
+  assert.match(html, /<html\s+lang="zh-CN"\s+data-theme="light">/);
+  assert.match(html, /<meta\s+name="color-scheme"\s+content="light dark">/);
+  assert.ok(!html.includes('class="sidebar"'), "legacy left sidebar must be replaced by top command header");
+  assert.ok(html.includes('class="command-header"'), "top command header must exist");
+  assert.match(css, /:root,[\s\S]*?color-scheme:\s*light;/);
+  assert.match(css, /html\[data-theme="dark"\]\s*\{[\s\S]*?color-scheme:\s*dark;/);
+  assert.match(css, /select\s+option\s*\{[\s\S]*?background-color:\s*#ffffff;[\s\S]*?color:\s*#111318;/);
+  assert.match(css, /html\[data-theme="dark"\]\s+select\s+option\s*\{[\s\S]*?background-color:\s*#13161c;[\s\S]*?color:\s*#f3f4f6;/);
   assert.ok(!/\.perspective-wrap\s+select\s*\{[^}]*background:\s*transparent/.test(css), "perspective select must not use transparent background");
 });
 
@@ -492,4 +500,34 @@ test("truthful $480 / 3-concurrency rules, proxy isolation badge, and keyboard s
   assert.equal(elements.get("terminal-modal").hidden, false);
   windowListeners.keydown({ key: "Escape", target: { tagName: "BODY" } });
   assert.equal(elements.get("terminal-modal").hidden, true);
+});
+test("Swiss light default, one-click dark toggle, keyboard T shortcut, and storage persistence", async () => {
+  const store = new Map();
+  const { context, document, elements, windowListeners } = setup(async (path) => {
+    if (path === "/api/dashboard/bootstrap") return { ok: false, status: 401 };
+    return { ok: true, json: async () => ({}) };
+  }, store);
+
+  await vm.runInContext("bootstrap()", context);
+  assert.equal(document.documentElement.dataset.theme, "light");
+  assert.equal(elements.get("meta-theme-color").attrs.content, "#f6f6f4");
+
+  // Click topbar theme toggle -> switches to dark & persists
+  elements.get("theme-toggle-button").listeners.click();
+  assert.equal(document.documentElement.dataset.theme, "dark");
+  assert.equal(store.get("stats_theme_mode"), "dark");
+  assert.equal(elements.get("meta-theme-color").attrs.content, "#0b0d11");
+
+  // Keyboard T outside inputs -> toggles back to light
+  windowListeners.keydown({ key: "t", target: { tagName: "BODY" } });
+  assert.equal(document.documentElement.dataset.theme, "light");
+  assert.equal(store.get("stats_theme_mode"), "light");
+
+  // Typing 't' inside an INPUT must NOT toggle theme
+  windowListeners.keydown({ key: "t", target: { tagName: "INPUT" } });
+  assert.equal(document.documentElement.dataset.theme, "light");
+
+  // Login screen theme toggle works as well
+  elements.get("login-theme-toggle").listeners.click();
+  assert.equal(document.documentElement.dataset.theme, "dark");
 });
