@@ -407,10 +407,10 @@ test("terminal quota modal opens from topbar & personal cabin and toggles origin
   assert.match(modalText, /张测试/);
   assert.match(modalText, /https:\/\/api\.example\.com/);
   assert.match(modalText, /\$TEAM_GATEWAY_ORIGIN\/v1\/usage\?pretty=1/);
-  assert.match(modalText, /\/v1\/usage\?format=statusline/);
+  assert.match(modalText, /\?format=statusline/);
   assert.match(modalText, /\?usage/);
-  assert.match(modalText, /ANTHROPIC_MODEL="gpt-6-astra\[1m\]"/);
-  assert.match(modalText, /Codex CLI 和 Claude Code 都会在客户端本地拦截内置的 \/usage/);
+  assert.doesNotMatch(modalText, /ANTHROPIC_MODEL=/);
+  assert.match(modalText, /Codex CLI 会在客户端本地拦截内置的 \/usage 与 \/quota/);
   assert.doesNotMatch(modalText, /TEAM_GATEWAY_ORIGIN\/usage\?/);
 
   // Toggle to intranet entry

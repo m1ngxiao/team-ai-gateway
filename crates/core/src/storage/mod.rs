@@ -2413,6 +2413,10 @@ impl Storage {
         self.ensure_quota_pool_tables()?;
         self.ensure_account_manager_tables()?;
         self.seed_missing_builtin_models_v2()?;
+        self.apply_compat_migration(
+            "142_observability_billed_log_retention_compaction",
+            |s| s.compact_observability_storage_for_existing_databases(),
+        )?;
         Ok(())
     }
 

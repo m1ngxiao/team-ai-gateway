@@ -1363,12 +1363,20 @@ function renderUsageView() {
   const claudePool = snapshot?.pool_usage?.claude?.[activePeriod] || {};
   const unattPool = snapshot?.pool_usage?.unattributed?.[activePeriod] || {};
 
-  byId("usage-pool-cards").replaceChildren(
+  const showClaudePool = (snapshot?.claude_accounts || []).length > 0 || (claudePool.requests || 0) > 0;
+  const poolCards = [
     el("div", "kpi-card", el("span", "kpi-label", "团队全量合计"), el("span", "kpi-value num", fmtUsd(total.estimated_usd)), el("span", "kpi-sub num", `${fmtInt(total.requests)} 次 · ${fmtTokens(total.total_tokens)} tokens`)),
     el("div", "kpi-card", el("span", "kpi-label", "OpenAI GPT 号池"), el("span", "kpi-value num", fmtUsd(openaiPool.estimated_usd)), el("span", "kpi-sub num", `${fmtInt(openaiPool.requests)} 次 · ${fmtTokens(openaiPool.total_tokens)} tokens`)),
-    el("div", "kpi-card", el("span", "kpi-label", "Claude 订阅池"), el("span", "kpi-value num", fmtUsd(claudePool.estimated_usd)), el("span", "kpi-sub num", `${fmtInt(claudePool.requests)} 次 · ${fmtTokens(claudePool.total_tokens)} tokens`)),
+  ];
+  if (showClaudePool) {
+    poolCards.push(
+      el("div", "kpi-card", el("span", "kpi-label", "Claude 订阅池"), el("span", "kpi-value num", fmtUsd(claudePool.estimated_usd)), el("span", "kpi-sub num", `${fmtInt(claudePool.requests)} 次 · ${fmtTokens(claudePool.total_tokens)} tokens`))
+    );
+  }
+  poolCards.push(
     el("div", "kpi-card", el("span", "kpi-label", "历史 / 未归属来源"), el("span", "kpi-value num", fmtUsd(unattPool.estimated_usd)), el("span", "kpi-sub num", `${fmtInt(unattPool.requests)} 次 · ${fmtTokens(unattPool.total_tokens)} tokens`))
   );
+  byId("usage-pool-cards").replaceChildren(...poolCards);
 
   const groups = (snapshot?.key_groups || []).slice().sort((a, b) => {
     const ua = a.usage?.[activePeriod] || {};
@@ -1926,47 +1934,23 @@ function renderTerminalModal() {
   ].join("\n");
 
   const chatSnippet = [
-    `# 在 Codex CLI 或 Claude Code 对话框直接输入以下任一指令（网关本地秒回，0 Token / $0.00）：`,
+    `# 在 Codex CLI 对话框直接输入以下任一指令（网关本地秒回，0 Token / $0.00）：`,
     `?usage`,
     `?quota`,
     `#usage`,
     `查额度`,
     "",
-    `# 重要：Codex CLI 和 Claude Code 都会在客户端本地拦截内置的 /usage（Codex 还会拦截 /quota），`,
-    `# 不会发往中转站；请直接发 "?usage"、"?quota"、"#usage" 或 "查额度"。`,
-    `# 已适配 Claude Code 2.x 自动附带的 <system-reminder> 与末尾 # Environment 系统块；`,
-    `# 同时支持 Codex 新版 WebSocket 通道与 HTTP /v1/responses，且 Key 用满 $240 后依然可查。`,
+    `# 重要：Codex CLI 会在客户端本地拦截内置的 /usage 与 /quota，不会发往中转站；`,
+    `# 请直接发 "?usage"、"?quota"、"#usage" 或 "查额度"。`,
+    `# 同时支持 Codex 新版 WebSocket 通道与 HTTP /v1/responses，且 Key 用满 $480 后依然可查。`,
     `# 每次响应头也会自动替换为本 Key 的 x-codex-* 滚动配额信息。`,
-  ].join("\n");
-
-  const claudeSnippet = [
-    `# 1) Claude Code 环境变量（无需改 ~/.claude/settings.json 的也可放进 shell；ANTHROPIC_BASE_URL 不要带末尾 /v1）：`,
-    `export ANTHROPIC_BASE_URL="${originUrl}"`,
-    `export ANTHROPIC_AUTH_TOKEN="在这里替换为你的专属API_KEY"`,
-    `export ANTHROPIC_MODEL="gpt-6-astra[1m]"         # [1m] 可消除 Claude Code 的 200k 上下文告警`,
-    `export ANTHROPIC_DEFAULT_HAIKU_MODEL="gpt-6-luna" # 探索子代理默认更省钱；未设置时网关也会自动映射 claude-*`,
-    "",
-    `# 2) 安装底部 Statusline 与 /quota 自定义斜杠指令：`,
-    `mkdir -p ~/.claude/commands && cat <<'SH' > ~/.claude/team-quota-statusline.sh && chmod +x ~/.claude/team-quota-statusline.sh`,
-    `#!/usr/bin/env bash`,
-    `KEY="\${ANTHROPIC_AUTH_TOKEN:-\${ANTHROPIC_API_KEY:-}}"`,
-    `BASE="\${ANTHROPIC_BASE_URL:-${originUrl}}"`,
-    `BASE="\${BASE%/v1}"`,
-    `[ -n "$KEY" ] && curl -fsS -m 2 -H "x-api-key: $KEY" "$BASE/v1/usage?format=statusline" 2>/dev/null || echo "Key $240"`,
-    `SH`,
-    "",
-    `cat <<'MD' > ~/.claude/commands/quota.md`,
-    `直接在终端执行只读命令 \`BASE="\${ANTHROPIC_BASE_URL:-${originUrl}}"; curl -sS -H "x-api-key: \${ANTHROPIC_AUTH_TOKEN:-\${ANTHROPIC_API_KEY}}" "\${BASE%/v1}/v1/usage?pretty=1"\` 并原样展示输出结果（不要调用任何其他工具或修改文件）。`,
-    `MD`,
-    `# 在 ~/.claude/settings.json 中添加: "statusLine": { "type": "command", "command": "~/.claude/team-quota-statusline.sh" }`,
   ].join("\n");
 
   body.replaceChildren(
     toolbar,
     previewSection,
-    buildSnippetBlock("方式 1 · 对话内直接发送（零配置 · Codex CLI & Claude Code 通用）", "本地拦截响应耗时 <1ms，计费日志固定 0 Token / $0.00，甚至 Key 用满 $480 后依然可查。", chatSnippet),
-    buildSnippetBlock("方式 2 · 终端 curl / gq 快捷命令（零消耗 · JSON / 卡片 / Statusline）", "公网与内网入口均统一走 /v1/usage，支持 ?pretty=1 / ?format=statusline / 默认 JSON 三种格式。", curlSnippet),
-    buildSnippetBlock("方式 3 · Claude Code 推荐配置 + 底部 Statusline + /quota 指令", "同一把团队 Key 直接兼容 Claude Code，网关自动适配 Haiku/Sonnet/Opus 子代理与长上下文后缀。", claudeSnippet)
+    buildSnippetBlock("方式 1 · 对话内直接发送（零配置 · Codex CLI 直接查询）", "本地拦截响应耗时 <1ms，计费日志固定 0 Token / $0.00，甚至 Key 用满 $480 后依然可查。", chatSnippet),
+    buildSnippetBlock("方式 2 · 终端 curl / gq 快捷命令（零消耗 · JSON / 卡片 / Statusline）", "公网与内网入口均统一走 /v1/usage，支持 ?pretty=1 / ?format=statusline / 默认 JSON 三种格式。", curlSnippet)
   );
 }
 

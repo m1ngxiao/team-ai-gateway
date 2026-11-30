@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
@@ -11,8 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 const DEFAULT_TRACE_QUEUE_CAPACITY: usize = 0;
+const DEFAULT_TRACE_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const TRACE_FLUSH_WAIT_TIMEOUT_MS: u64 = 200;
 const ENV_TRACE_QUEUE_CAPACITY: &str = "CODEXMANAGER_TRACE_QUEUE_CAPACITY";
+const ENV_TRACE_MAX_FILE_BYTES: &str = "CODEXMANAGER_TRACE_MAX_FILE_BYTES";
 const ENV_GEMINI_TRACE_DIAGNOSTICS: &str = "CODEXMANAGER_GEMINI_TRACE_DIAGNOSTICS";
 const ENV_GATEWAY_TRACE_STDOUT: &str = "CODEXMANAGER_GATEWAY_TRACE_STDOUT";
 const ENV_GATEWAY_TRACE_STDOUT_SLOW_MS: &str = "CODEXMANAGER_GATEWAY_TRACE_STDOUT_SLOW_MS";
@@ -172,9 +174,24 @@ impl TraceAsyncWriter {
     }
 }
 
+fn trace_max_file_bytes() -> u64 {
+    std::env::var(ENV_TRACE_MAX_FILE_BYTES)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TRACE_MAX_FILE_BYTES)
+}
+
+fn rotated_trace_file_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
 struct TraceFileWriter {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
+    written_bytes: u64,
+    max_file_bytes: u64,
 }
 
 impl TraceFileWriter {
@@ -190,7 +207,16 @@ impl TraceFileWriter {
     /// # 返回
     /// 返回函数执行结果
     fn new(path: PathBuf) -> Self {
-        Self { path, writer: None }
+        Self::with_max_bytes(path, trace_max_file_bytes())
+    }
+
+    fn with_max_bytes(path: PathBuf, max_file_bytes: u64) -> Self {
+        Self {
+            path,
+            writer: None,
+            written_bytes: 0,
+            max_file_bytes,
+        }
     }
 
     /// 函数 `reset_path`
@@ -211,6 +237,7 @@ impl TraceFileWriter {
         }
         self.path = next_path;
         self.writer = None;
+        self.written_bytes = 0;
     }
 
     /// 函数 `append_line`
@@ -227,11 +254,44 @@ impl TraceFileWriter {
     /// # 返回
     /// 返回函数执行结果
     fn append_line(&mut self, line: &str, flush: bool) -> std::io::Result<()> {
-        let writer = self.ensure_open_writer()?;
-        writeln!(writer, "{line}")?;
-        if flush {
-            writer.flush()?;
+        let incoming_bytes = (line.len() as u64).saturating_add(1);
+        self.maybe_rotate_before_write(incoming_bytes)?;
+        {
+            let writer = self.ensure_open_writer()?;
+            writeln!(writer, "{line}")?;
+            if flush {
+                writer.flush()?;
+            }
         }
+        self.written_bytes = self.written_bytes.saturating_add(incoming_bytes);
+        Ok(())
+    }
+
+    fn maybe_rotate_before_write(&mut self, incoming_bytes: u64) -> std::io::Result<()> {
+        if self.max_file_bytes == 0 {
+            return Ok(());
+        }
+        if self.writer.is_none() {
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                self.written_bytes = meta.len();
+            } else {
+                self.written_bytes = 0;
+            }
+        }
+        if self.written_bytes == 0
+            || self.written_bytes.saturating_add(incoming_bytes) <= self.max_file_bytes
+        {
+            return Ok(());
+        }
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+        }
+        let rotated = rotated_trace_file_path(&self.path);
+        let _ = std::fs::remove_file(&rotated);
+        if self.path.exists() {
+            std::fs::rename(&self.path, &rotated)?;
+        }
+        self.written_bytes = 0;
         Ok(())
     }
 
@@ -252,6 +312,7 @@ impl TraceFileWriter {
                 .create(true)
                 .append(true)
                 .open(&self.path)?;
+            self.written_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
             self.writer = Some(BufWriter::new(file));
         }
         Ok(self.writer.as_mut().expect("writer should be initialized"))

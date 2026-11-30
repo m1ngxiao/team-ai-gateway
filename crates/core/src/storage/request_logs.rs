@@ -47,24 +47,14 @@ fn hide_billed_request_logs_sql() -> &'static str {
 }
 
 fn prune_request_logs_before_sql() -> &'static str {
-    "DELETE FROM request_logs
-     WHERE cleared_at IS NULL
-       AND created_at < ?1
-       AND NOT EXISTS (
-         SELECT 1 FROM request_charge_snapshots snapshots
-         WHERE snapshots.request_log_id=request_logs.id
-       )"
+    "DELETE FROM request_logs WHERE created_at < ?1"
 }
 
-fn hide_billed_request_logs_before_sql() -> &'static str {
-    "UPDATE request_logs
-     SET cleared_at = ?2
-     WHERE cleared_at IS NULL
-       AND created_at < ?1
-       AND EXISTS (
-         SELECT 1 FROM request_charge_snapshots snapshots
-         WHERE snapshots.request_log_id=request_logs.id
-       )"
+fn prune_request_charge_snapshots_before_sql() -> &'static str {
+    "DELETE FROM request_charge_snapshots
+     WHERE request_log_id IN (
+       SELECT id FROM request_logs WHERE created_at < ?1
+     )"
 }
 
 impl Storage {
@@ -616,19 +606,11 @@ impl Storage {
         }
         self.rollup_request_token_stats_before(cutoff_ts)?;
         if self.has_table("request_charge_snapshots")? {
-            let hidden_logs = self
-                .conn
-                .execute(hide_billed_request_logs_before_sql(), [cutoff_ts, now_ts()])?;
-            let deleted_logs = self
-                .conn
-                .execute(prune_request_logs_before_sql(), [cutoff_ts])?;
-            Ok(hidden_logs.saturating_add(deleted_logs))
-        } else {
-            self.conn.execute(
-                "DELETE FROM request_logs WHERE created_at < ?1",
-                [cutoff_ts],
-            )
+            self.conn
+                .execute(prune_request_charge_snapshots_before_sql(), [cutoff_ts])?;
         }
+        self.conn
+            .execute(prune_request_logs_before_sql(), [cutoff_ts])
     }
 
     pub fn prune_request_logs_by_retention(&self, now: i64) -> Result<usize> {

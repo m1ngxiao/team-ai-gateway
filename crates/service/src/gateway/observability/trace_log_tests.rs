@@ -161,3 +161,62 @@ fn sanitize_text_redacts_image_generation_result_payloads() {
     assert!(!sanitized.contains("QUJDREVGRw=="));
     assert!(!sanitized.contains("cGFydA=="));
 }
+
+#[test]
+fn trace_file_writer_rotates_when_exceeding_max_bytes() {
+    let dir = std::env::temp_dir().join(format!(
+        "codexmanager-trace-rotate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("gateway-trace.log");
+    let rotated_path = super::rotated_trace_file_path(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_file(&rotated_path);
+
+    let mut writer = super::TraceFileWriter::with_max_bytes(log_path.clone(), 40);
+    writer
+        .append_line("first-line-0123456789", true)
+        .expect("write first line");
+    writer
+        .append_line("second-line-0123456789", true)
+        .expect("write second line triggers rotation");
+
+    let backup = std::fs::read_to_string(&rotated_path).expect("read rotated backup");
+    let current = std::fs::read_to_string(&log_path).expect("read active log");
+    assert_eq!(backup, "first-line-0123456789\n");
+    assert_eq!(current, "second-line-0123456789\n");
+
+    let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_file(&rotated_path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn trace_file_writer_rotates_existing_oversized_file_on_first_write() {
+    let dir = std::env::temp_dir().join(format!(
+        "codexmanager-trace-rotate-existing-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("gateway-trace.log");
+    let rotated_path = super::rotated_trace_file_path(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_file(&rotated_path);
+    std::fs::write(&log_path, "legacy-oversized-log-content-0123456789\n")
+        .expect("seed legacy oversized log");
+
+    let mut writer = super::TraceFileWriter::with_max_bytes(log_path.clone(), 32);
+    writer
+        .append_line("fresh-after-startup", true)
+        .expect("first write rotates legacy oversized file");
+
+    let backup = std::fs::read_to_string(&rotated_path).expect("read rotated backup");
+    let current = std::fs::read_to_string(&log_path).expect("read active log");
+    assert!(backup.contains("legacy-oversized-log-content"));
+    assert_eq!(current, "fresh-after-startup\n");
+
+    let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_file(&rotated_path);
+    let _ = std::fs::remove_dir(&dir);
+}

@@ -1292,3 +1292,128 @@ fn request_logs_for_large_key_sets_use_temp_filter() {
     assert_eq!(summary.output_tokens, 10);
     assert_eq!(summary.estimated_cost_usd, 0.04);
 }
+
+#[test]
+fn prune_request_logs_before_deletes_expired_billed_and_cleared_logs_after_rollup() {
+    let storage = Storage::open_in_memory().expect("open");
+    storage.init().expect("init");
+
+    let expired_billed_id = storage
+        .insert_request_log(&RequestLog {
+            trace_id: Some("trc-expired-billed".to_string()),
+            key_id: Some("key-prune-billed".to_string()),
+            request_path: "/v1/responses".to_string(),
+            method: "POST".to_string(),
+            model: Some("gpt-6-astra".to_string()),
+            status_code: Some(200),
+            created_at: 1_000,
+            ..Default::default()
+        })
+        .expect("insert expired billed log");
+    storage
+        .insert_request_token_stat(&RequestTokenStat {
+            request_log_id: expired_billed_id,
+            key_id: Some("key-prune-billed".to_string()),
+            model: Some("gpt-6-astra".to_string()),
+            input_tokens: Some(120),
+            cached_input_tokens: Some(20),
+            output_tokens: Some(30),
+            total_tokens: Some(150),
+            reasoning_output_tokens: Some(5),
+            estimated_cost_usd: Some(0.12),
+            created_at: 1_000,
+            ..RequestTokenStat::default()
+        })
+        .expect("insert expired token stat");
+    storage
+        .conn
+        .execute(
+            "INSERT INTO request_charge_snapshots(
+               request_log_id, model_id, model_slug, tier_min_input_tokens, usage_source,
+               input_tokens, cached_input_tokens, output_tokens,
+               input_microusd_per_1m, cached_input_microusd_per_1m,
+               output_microusd_per_1m, rate_multiplier_millis,
+               base_cost_microusd, charged_cost_microusd, currency, created_at
+             ) VALUES(
+               ?1, NULL, 'gpt-6-astra', 0, 'actual',
+               120, 20, 30, 100, 10, 200, 1000, 120000, 120000, 'USD', 1000
+             )",
+            [expired_billed_id],
+        )
+        .expect("insert expired charge snapshot");
+
+    let expired_cleared_id = storage
+        .insert_request_log(&RequestLog {
+            trace_id: Some("trc-expired-cleared".to_string()),
+            key_id: Some("key-prune-billed".to_string()),
+            request_path: "/v1/responses".to_string(),
+            method: "POST".to_string(),
+            status_code: Some(200),
+            created_at: 1_100,
+            ..Default::default()
+        })
+        .expect("insert expired cleared log");
+    storage
+        .conn
+        .execute(
+            "UPDATE request_logs SET cleared_at = 2000 WHERE id = ?1",
+            [expired_cleared_id],
+        )
+        .expect("mark expired log cleared");
+
+    let recent_billed_id = storage
+        .insert_request_log(&RequestLog {
+            trace_id: Some("trc-recent-billed".to_string()),
+            key_id: Some("key-prune-billed".to_string()),
+            request_path: "/v1/responses".to_string(),
+            method: "POST".to_string(),
+            model: Some("gpt-6-astra".to_string()),
+            status_code: Some(200),
+            created_at: 5_000,
+            ..Default::default()
+        })
+        .expect("insert recent billed log");
+    storage
+        .conn
+        .execute(
+            "INSERT INTO request_charge_snapshots(
+               request_log_id, model_id, model_slug, tier_min_input_tokens, usage_source,
+               input_tokens, cached_input_tokens, output_tokens,
+               input_microusd_per_1m, cached_input_microusd_per_1m,
+               output_microusd_per_1m, rate_multiplier_millis,
+               base_cost_microusd, charged_cost_microusd, currency, created_at
+             ) VALUES(
+               ?1, NULL, 'gpt-6-astra', 0, 'actual',
+               50, 0, 10, 100, 10, 200, 1000, 50000, 50000, 'USD', 5000
+             )",
+            [recent_billed_id],
+        )
+        .expect("insert recent charge snapshot");
+
+    let deleted = storage
+        .prune_request_logs_before(3_600)
+        .expect("prune expired logs");
+    assert_eq!(deleted, 2);
+
+    let remaining_logs: i64 = storage
+        .conn
+        .query_row("SELECT COUNT(*) FROM request_logs", [], |row| row.get(0))
+        .expect("count remaining logs");
+    assert_eq!(remaining_logs, 1);
+
+    let remaining_snapshots: i64 = storage
+        .conn
+        .query_row("SELECT COUNT(*) FROM request_charge_snapshots", [], |row| {
+            row.get(0)
+        })
+        .expect("count remaining charge snapshots");
+    assert_eq!(remaining_snapshots, 1);
+
+    let rolled_up_usage = storage
+        .summarize_request_logs_between(0, 3_600)
+        .expect("summarize rolled up usage");
+    assert_eq!(rolled_up_usage.input_tokens, 120);
+    assert_eq!(rolled_up_usage.cached_input_tokens, 20);
+    assert_eq!(rolled_up_usage.output_tokens, 30);
+    assert_eq!(rolled_up_usage.reasoning_output_tokens, 5);
+}
