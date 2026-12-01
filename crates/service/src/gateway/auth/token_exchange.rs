@@ -13,6 +13,7 @@ use crate::usage_http::{
 const ACCOUNT_TOKEN_EXCHANGE_LOCK_TTL_SECS: i64 = 30 * 60;
 const ACCOUNT_TOKEN_EXCHANGE_LOCK_CLEANUP_INTERVAL_SECS: i64 = 60;
 const API_KEY_ACCESS_TOKEN_REFRESH_AHEAD_SECS: i64 = 60;
+const ACCOUNT_TOKEN_EXCHANGE_UNSUPPORTED_TTL_SECS: u64 = 6 * 60 * 60;
 
 struct AccountTokenExchangeLockEntry {
     lock: Arc<Mutex<()>>,
@@ -27,6 +28,37 @@ struct AccountTokenExchangeLockTable {
 
 static ACCOUNT_TOKEN_EXCHANGE_LOCKS: OnceLock<Mutex<AccountTokenExchangeLockTable>> =
     OnceLock::new();
+static ACCOUNT_TOKEN_EXCHANGE_UNSUPPORTED: OnceLock<
+    Mutex<HashMap<String, (String, std::time::Instant)>>,
+> = OnceLock::new();
+
+fn is_missing_organization_id_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("missing organization_id")
+}
+
+fn account_token_exchange_marked_unsupported(account_id: &str, id_token: &str) -> bool {
+    let cell = ACCOUNT_TOKEN_EXCHANGE_UNSUPPORTED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = crate::lock_utils::lock_recover(cell, "account_token_exchange_unsupported");
+    let Some((cached_id_token, failed_at)) = map.get(account_id) else {
+        return false;
+    };
+    if failed_at.elapsed().as_secs() >= ACCOUNT_TOKEN_EXCHANGE_UNSUPPORTED_TTL_SECS
+        || cached_id_token != id_token
+    {
+        map.remove(account_id);
+        return false;
+    }
+    true
+}
+
+fn mark_account_token_exchange_unsupported(account_id: &str, id_token: &str) {
+    let cell = ACCOUNT_TOKEN_EXCHANGE_UNSUPPORTED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = crate::lock_utils::lock_recover(cell, "account_token_exchange_unsupported");
+    map.insert(
+        account_id.to_string(),
+        (id_token.to_string(), std::time::Instant::now()),
+    );
+}
 
 /// 函数 `account_token_exchange_lock`
 ///
@@ -236,6 +268,12 @@ pub(super) fn resolve_openai_bearer_token(
         return Ok(existing);
     }
 
+    if !should_mark_account_unavailable_after_refresh_failure_for_bearer_exchange(token)
+        && account_token_exchange_marked_unsupported(&account.id, token.id_token.trim())
+    {
+        return Ok(token.access_token.trim().to_string());
+    }
+
     let exchange_lock = account_token_exchange_lock(&account.id);
     let _guard =
         crate::lock_utils::lock_recover(exchange_lock.as_ref(), "account_token_exchange_lock");
@@ -254,6 +292,12 @@ pub(super) fn resolve_openai_bearer_token(
         return Ok(cached);
     }
 
+    if !should_mark_account_unavailable_after_refresh_failure_for_bearer_exchange(token)
+        && account_token_exchange_marked_unsupported(&account.id, token.id_token.trim())
+    {
+        return Ok(token.access_token.trim().to_string());
+    }
+
     let fallback_client_id = super::runtime_config::token_exchange_client_id();
     let client_id = api_key_exchange_client_id(token, &fallback_client_id);
     let issuer_env = super::runtime_config::token_exchange_default_issuer();
@@ -266,6 +310,12 @@ pub(super) fn resolve_openai_bearer_token(
     match exchange_and_persist_api_key_access_token(storage, token, &issuer, &client_id) {
         Ok(token) => return Ok(token),
         Err(exchange_err) => {
+            if is_missing_organization_id_error(&exchange_err) {
+                mark_account_token_exchange_unsupported(&account.id, token.id_token.trim());
+                if !should_mark_account_unavailable_after_refresh_failure_for_bearer_exchange(token) {
+                    return fallback_to_access_token(token, &exchange_err);
+                }
+            }
             if !token.refresh_token.trim().is_empty() {
                 let proxy_mode =
                     crate::account_proxy::resolve_account_proxy_mode(account.id.as_str());
@@ -356,6 +406,11 @@ fn clear_account_token_exchange_locks_for_tests() {
     if let Ok(mut table) = lock.lock() {
         table.entries.clear();
         table.last_cleanup_at = 0;
+    }
+    if let Some(unsupported) = ACCOUNT_TOKEN_EXCHANGE_UNSUPPORTED.get() {
+        if let Ok(mut map) = unsupported.lock() {
+            map.clear();
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ const MIN_MODEL_CATALOG_SYNC_INTERVAL_SECS: u64 = 60;
 static OFFICIAL_CATALOG_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static OFFICIAL_CATALOG_SYNC_STARTED: OnceLock<()> = OnceLock::new();
 static LAST_RECONCILED_SNAPSHOT_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static OFFICIAL_CATALOG_BG_REFRESH_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GatewayCatalogPolicy {
@@ -129,6 +131,102 @@ fn maybe_reconcile_from_cached_snapshot(storage: &Storage, snapshot: &Value) {
     *guard = Some(key);
 }
 
+struct OfficialCatalogBgRefreshGuard;
+
+impl Drop for OfficialCatalogBgRefreshGuard {
+    fn drop(&mut self) {
+        OFFICIAL_CATALOG_BG_REFRESH_INFLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_official_catalog_background_refresh(api_key_id: String, client_version: String) {
+    if OFFICIAL_CATALOG_BG_REFRESH_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawn_result = thread::Builder::new()
+        .name("official-model-catalog-refresh".to_string())
+        .spawn(move || {
+            let _guard = OfficialCatalogBgRefreshGuard;
+            let Some(storage) = crate::storage_helpers::open_storage() else {
+                return;
+            };
+            if let Err(err) =
+                refresh_official_model_catalog_locked(&storage, &api_key_id, &client_version, false)
+            {
+                log::warn!(
+                    "event=official_model_catalog_swr_refresh_failed client_version={client_version} error={err}"
+                );
+            }
+        });
+    if let Err(err) = spawn_result {
+        OFFICIAL_CATALOG_BG_REFRESH_INFLIGHT.store(false, Ordering::Release);
+        log::warn!("event=official_model_catalog_swr_spawn_failed error={err}");
+    }
+}
+
+fn refresh_official_model_catalog_locked(
+    storage: &Storage,
+    api_key_id: &str,
+    client_version: &str,
+    return_stale_on_error: bool,
+) -> Result<Value, String> {
+    let cache_path = official_catalog_cache_path(api_key_id);
+    let sync_lock = OFFICIAL_CATALOG_SYNC_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = crate::lock_utils::lock_recover(sync_lock, "official_catalog_sync");
+
+    let now = chrono::Utc::now().timestamp();
+    // Another caller may have completed the refresh while this caller waited for the lock.
+    let cached = load_compatible_official_snapshot(&cache_path, client_version);
+    if cached
+        .as_ref()
+        .is_some_and(|value| official_snapshot_is_fresh(value, now))
+    {
+        let snapshot = cached.expect("checked above");
+        maybe_reconcile_from_cached_snapshot(storage, &snapshot);
+        return Ok(snapshot);
+    }
+    let shared = latest_compatible_official_snapshot_in_cache_dir(client_version);
+    if shared
+        .as_ref()
+        .is_some_and(|value| official_snapshot_is_fresh(value, now))
+    {
+        let snapshot = shared.expect("checked above");
+        maybe_reconcile_from_cached_snapshot(storage, &snapshot);
+        return Ok(snapshot);
+    }
+
+    match fetch_official_model_catalog(storage, api_key_id, client_version) {
+        Ok((response, etag)) => {
+            let snapshot = build_official_snapshot(response, client_version, etag.as_deref())?;
+            write_official_snapshot(&cache_path, &snapshot)?;
+            if let Err(err) = reconcile_managed_models_from_official_snapshot(storage, &snapshot) {
+                log::warn!("event=reconcile_fetched_official_catalog_failed error={err}");
+            } else if let Some(key) = snapshot_reconcile_key(&snapshot) {
+                let cell = LAST_RECONCILED_SNAPSHOT_KEY.get_or_init(|| Mutex::new(None));
+                let mut guard = crate::lock_utils::lock_recover(cell, "last_reconciled_snapshot");
+                *guard = Some(key);
+            }
+            Ok(snapshot)
+        }
+        Err(err) => {
+            if return_stale_on_error {
+                if let Some(snapshot) = cached.or(shared) {
+                    log::warn!(
+                        "refresh official Codex model catalog failed; using stale snapshot for client_version {client_version}: {err}"
+                    );
+                    return Ok(snapshot);
+                }
+            }
+            Err(format!(
+                "refresh official Codex model catalog failed and no snapshot exists for client_version {client_version}: {err}"
+            ))
+        }
+    }
+}
+
 fn load_or_sync_official_model_catalog(
     storage: &Storage,
     api_key_id: &str,
@@ -146,45 +244,23 @@ fn load_or_sync_official_model_catalog(
         return Ok(snapshot);
     }
 
-    let sync_lock = OFFICIAL_CATALOG_SYNC_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = crate::lock_utils::lock_recover(sync_lock, "official_catalog_sync");
-
-    // Another caller may have completed the refresh while this caller waited for the lock.
-    let cached = load_compatible_official_snapshot(&cache_path, &client_version);
-    if cached
+    let shared = latest_compatible_official_snapshot_in_cache_dir(&client_version);
+    if shared
         .as_ref()
-        .is_some_and(|value| official_snapshot_is_fresh(value, chrono::Utc::now().timestamp()))
+        .is_some_and(|value| official_snapshot_is_fresh(value, now))
     {
-        let snapshot = cached.expect("checked above");
+        let snapshot = shared.expect("checked above");
         maybe_reconcile_from_cached_snapshot(storage, &snapshot);
         return Ok(snapshot);
     }
 
-    match fetch_official_model_catalog(storage, api_key_id, &client_version) {
-        Ok((response, etag)) => {
-            let snapshot = build_official_snapshot(response, &client_version, etag.as_deref())?;
-            write_official_snapshot(&cache_path, &snapshot)?;
-            if let Err(err) = reconcile_managed_models_from_official_snapshot(storage, &snapshot) {
-                log::warn!("event=reconcile_fetched_official_catalog_failed error={err}");
-            } else if let Some(key) = snapshot_reconcile_key(&snapshot) {
-                let cell = LAST_RECONCILED_SNAPSHOT_KEY.get_or_init(|| Mutex::new(None));
-                let mut guard = crate::lock_utils::lock_recover(cell, "last_reconciled_snapshot");
-                *guard = Some(key);
-            }
-            Ok(snapshot)
-        }
-        Err(err) => match cached {
-            Some(snapshot) => {
-                log::warn!(
-                    "refresh official Codex model catalog failed; using stale snapshot for client_version {client_version}: {err}"
-                );
-                Ok(snapshot)
-            }
-            None => Err(format!(
-                "refresh official Codex model catalog failed and no snapshot exists for client_version {client_version}: {err}"
-            )),
-        },
+    if let Some(stale) = cached.or(shared) {
+        maybe_reconcile_from_cached_snapshot(storage, &stale);
+        spawn_official_catalog_background_refresh(api_key_id.to_string(), client_version);
+        return Ok(stale);
     }
+
+    refresh_official_model_catalog_locked(storage, api_key_id, &client_version, true)
 }
 
 fn fetch_official_model_catalog(
@@ -221,8 +297,15 @@ fn fetch_official_model_catalog(
     let mut errors = Vec::new();
     for (account, mut token) in routed.candidates {
         let result = (|| {
-            let bearer =
-                crate::gateway::gateway_resolve_openai_bearer_token(storage, &account, &mut token)?;
+            let trimmed_access_token = token.access_token.trim();
+            let bearer = if !trimmed_access_token.is_empty()
+                && codexmanager_core::auth::extract_token_exp(trimmed_access_token)
+                    .map_or(true, |exp| exp > codexmanager_core::storage::now_ts() + 60)
+            {
+                trimmed_access_token.to_string()
+            } else {
+                crate::gateway::gateway_resolve_openai_bearer_token(storage, &account, &mut token)?
+            };
             let client = crate::gateway::upstream_client_for_account(account.id.as_str())?;
             let mut request = client
                 .get(models_url.clone())
@@ -862,7 +945,8 @@ fn sync_official_model_catalog_once() {
         .map(|key| key.id);
 
     if let Some(key_id) = active_key_id {
-        match load_or_sync_official_model_catalog(&storage, &key_id) {
+        let client_version = crate::gateway::current_codex_user_agent_version();
+        match refresh_official_model_catalog_locked(&storage, &key_id, &client_version, true) {
             Ok(_) => return,
             Err(err) => {
                 log::warn!("event=official_model_catalog_background_fetch_failed error={err}");

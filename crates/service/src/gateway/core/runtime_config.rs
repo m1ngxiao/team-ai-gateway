@@ -28,6 +28,8 @@ static UPSTREAM_CLIENT_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_UPSTREAM_CLIENT_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static DIRECT_UPSTREAM_CLIENT_USE_COUNT: AtomicUsize = AtomicUsize::new(0);
+const DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS: u64 = 25;
+const DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS: u64 = 15;
 static RUNTIME_CONFIG_LOADED: OnceLock<()> = OnceLock::new();
 static REQUEST_GATE_WAIT_TIMEOUT_MS: AtomicU64 =
     AtomicU64::new(DEFAULT_REQUEST_GATE_WAIT_TIMEOUT_MS);
@@ -447,8 +449,12 @@ pub(crate) fn build_account_test_client_with_timeouts(
         .timeout(overall_timeout)
         .connect_timeout(upstream_connect_timeout_cached())
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .pool_idle_timeout(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .tcp_keepalive(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS,
+        )));
     if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
         let proxy = Proxy::all(proxy_url).map_err(|err| format!("invalid proxy url: {err}"))?;
         builder = builder.proxy(proxy);
@@ -757,8 +763,12 @@ fn build_direct_upstream_client() -> Client {
         .timeout(None::<Duration>)
         .connect_timeout(upstream_connect_timeout_cached())
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
-        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .tcp_keepalive(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS,
+        )))
         .build()
         .unwrap_or_else(|err| {
             log::warn!(
@@ -792,8 +802,12 @@ fn build_blocking_client_with_proxy_strict(proxy_url: Option<&str>) -> Result<Cl
         .timeout(None::<Duration>)
         .connect_timeout(upstream_connect_timeout_cached())
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .pool_idle_timeout(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .tcp_keepalive(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS,
+        )));
     if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
         let proxy = Proxy::all(proxy_url).map_err(|err| format!("invalid proxy url: {err}"))?;
         builder = builder.proxy(proxy);
@@ -809,8 +823,12 @@ fn build_async_client_with_proxy_strict(
     let mut builder = reqwest::Client::builder()
         .connect_timeout(upstream_connect_timeout_cached())
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .pool_idle_timeout(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .tcp_keepalive(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS,
+        )));
     if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
         let proxy = Proxy::all(proxy_url).map_err(|err| format!("invalid proxy url: {err}"))?;
         builder = builder.proxy(proxy);
@@ -841,8 +859,12 @@ fn build_upstream_client_with_proxy(proxy_url: Option<&str>) -> Client {
         // 中文注释：连接阶段设置超时，避免网络异常时线程长期卡死占满并发槽位。
         .connect_timeout(upstream_connect_timeout_cached())
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .pool_idle_timeout(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .tcp_keepalive(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS,
+        )));
     if let Some(proxy_url) = proxy_url {
         let proxy = match Proxy::all(proxy_url) {
             Ok(proxy) => proxy,
@@ -870,8 +892,12 @@ fn build_async_upstream_client_with_proxy(proxy_url: Option<&str>) -> reqwest::C
     let mut builder = reqwest::Client::builder()
         .connect_timeout(upstream_connect_timeout_cached())
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Some(Duration::from_secs(90)))
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .pool_idle_timeout(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .tcp_keepalive(Some(Duration::from_secs(
+            DEFAULT_UPSTREAM_TCP_KEEPALIVE_SECS,
+        )));
     if let Some(proxy_url) = proxy_url {
         let proxy = match Proxy::all(proxy_url) {
             Ok(proxy) => proxy,

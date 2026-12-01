@@ -2807,8 +2807,15 @@ async fn connect_account_upstream_websocket(
     ws_url: &str,
     strip_session_affinity: bool,
 ) -> Result<UpstreamWebsocketStream, String> {
-    let (authorization, token) =
-        resolve_upstream_authorization_for_websocket(account.clone(), token).await?;
+    let use_chatgpt_access_token = crate::gateway::gateway_should_send_chatgpt_account_header(
+        &context.effective_upstream_base,
+    );
+    let (authorization, token) = resolve_upstream_authorization_for_websocket(
+        account.clone(),
+        token,
+        use_chatgpt_access_token,
+    )
+    .await?;
     let request = build_upstream_websocket_request(
         ws_url,
         account,
@@ -2912,6 +2919,7 @@ async fn connect_account_upstream_websocket(
 async fn resolve_upstream_authorization_for_websocket(
     account: codexmanager_core::storage::Account,
     token: codexmanager_core::storage::Token,
+    use_chatgpt_access_token: bool,
 ) -> Result<(WsUpstreamAuthorization, codexmanager_core::storage::Token), String> {
     let join_result = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let storage = open_storage()
@@ -2945,8 +2953,21 @@ async fn resolve_upstream_authorization_for_websocket(
             }
         }
         let mut token = token;
-        let bearer =
-            crate::gateway::gateway_resolve_openai_bearer_token(&storage, &account, &mut token)?;
+        let bearer = if use_chatgpt_access_token {
+            let trimmed = token.access_token.trim();
+            if !trimmed.is_empty()
+                && codexmanager_core::auth::extract_token_exp(trimmed)
+                    .map_or(true, |exp| exp > codexmanager_core::storage::now_ts() + 60)
+            {
+                trimmed.to_string()
+            } else {
+                crate::gateway::gateway_resolve_openai_bearer_token(
+                    &storage, &account, &mut token,
+                )?
+            }
+        } else {
+            crate::gateway::gateway_resolve_openai_bearer_token(&storage, &account, &mut token)?
+        };
         Ok((
             WsUpstreamAuthorization {
                 value: bearer,

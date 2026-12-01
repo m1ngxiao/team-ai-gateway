@@ -20,7 +20,18 @@ const AGENT_IDENTITY_AUTHAPI_BASE_URL: &str = "https://auth.openai.com/api/accou
 const AGENT_IDENTITY_CAPABILITY_RESPONSES_API: &str = "responsesapi";
 const AGENT_IDENTITY_KEY_DERIVATION_CONTEXT: &[u8] = b"codex-agent-identity-ed25519-v1";
 const AGENT_IDENTITY_KEY_SEED_BYTES: usize = 64;
-const AGENT_IDENTITY_BOOTSTRAP_FAILURE_TTL_SECS: u64 = 30 * 60;
+const AGENT_IDENTITY_BOOTSTRAP_FAILURE_TTL_SECS: u64 = 6 * 60 * 60;
+const AGENT_IDENTITY_ENABLED_ENV: &str = "CODEXMANAGER_AGENT_IDENTITY_ENABLED";
+
+fn agent_identity_enabled() -> bool {
+    match std::env::var(AGENT_IDENTITY_ENABLED_ENV) {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
 const AGENT_IDENTITY_REGISTRATION_OPERATION: &str = "identity";
 const AGENT_TASK_REGISTRATION_OPERATION: &str = "task";
 const AGENT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -120,6 +131,9 @@ pub(crate) fn resolve_or_bootstrap_account_agent_identity_authorization(
     account: &Account,
     token: &Token,
 ) -> Result<Option<ResolvedAgentIdentityAuthorization>, String> {
+    if !agent_identity_enabled() {
+        return Ok(None);
+    }
     resolve_or_bootstrap_account_agent_identity_authorization_with_base_url(
         storage,
         client,
@@ -260,6 +274,9 @@ pub(crate) fn recover_account_agent_identity_authorization(
     token: &Token,
     failed_task_id: &str,
 ) -> Result<Option<ResolvedAgentIdentityAuthorization>, String> {
+    if !agent_identity_enabled() {
+        return Ok(None);
+    }
     let failed_task_id = required_value(failed_task_id, "failed task_id")?;
     resolve_or_bootstrap_account_agent_identity_authorization_with_base_url(
         storage,
