@@ -531,3 +531,47 @@ test("Swiss light default, one-click dark toggle, keyboard T shortcut, and stora
   elements.get("login-theme-toggle").listeners.click();
   assert.equal(document.documentElement.dataset.theme, "dark");
 });
+
+test("member_policy errors are excluded from nav badge, net rate KPI, and overview anomaly digest", () => {
+  const { context, elements } = setup();
+  const policyOnlyFixture = structuredClone(fixture);
+  const policyDay = {
+    ...makeHealth("2026-11-14", 105, 100, 0, 2, [
+      {
+        signature: "key_concurrency_limit",
+        layer: "member_policy",
+        severity: "info",
+        title: "触发单 Key 并发保护上限 (429)",
+        meaning: "同一专属 Key 已有请求正在生成。",
+        action: "属于单人并发保护，不计入系统异常与净成功率。",
+        count: 3,
+        status_codes: [429],
+        top_models: ["gpt-6-astra"],
+        affected_keys: 1,
+        last_seen_at: 1794649000,
+        sample_message: "HTTP 429 · 当前专属 Key 并发请求数已达上限",
+      },
+    ]),
+    failed: 5,
+    member_policy_count: 3,
+    system_failed_count: 0,
+    effective_success_rate: 100.0,
+    error_layers: [
+      { layer: "gateway_pool", count: 0 },
+      { layer: "upstream_openai", count: 0 },
+      { layer: "member_policy", count: 3 },
+      { layer: "client_cancelled", count: 2 },
+    ],
+  };
+  policyOnlyFixture.request_health.today = policyDay;
+  policyOnlyFixture.request_health.days[policyOnlyFixture.request_health.days.length - 1] = policyDay;
+
+  vm.runInContext(`snapshot = ${JSON.stringify(policyOnlyFixture)}; renderActiveView();`, context);
+
+  assert.equal(elements.get("nav-errors-badge").hidden, true);
+  assert.match(elements.get("pulse-strip").textContent, /已剔除配置\/额度 3 · 取消 2/);
+  const digestText = elements.get("overview-error-digest").textContent;
+  assert.match(digestText, /该时段中转站与共享池运行零异常/);
+  assert.match(digestText, /另有个人额度\/客户端配置拦截 3 次/);
+  assert.ok(!digestText.includes("触发单 Key 并发保护上限"));
+});

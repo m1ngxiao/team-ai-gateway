@@ -224,6 +224,7 @@ class RequestHealthSummary(ClosedModel):
     success_rate: float = Field(ge=0, le=100)
     effective_success_rate: float = Field(default=0.0, ge=0, le=100)
     client_cancelled_count: int = Field(default=0, ge=0)
+    member_policy_count: int = Field(default=0, ge=0)
     system_failed_count: int = Field(default=0, ge=0)
     error_categories: list[ErrorCategoryCount] = Field(max_length=10)
     error_layers: list[ErrorLayerCount] = Field(default_factory=list, max_length=8)

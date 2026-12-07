@@ -1,5 +1,25 @@
 use tiny_http::{Request, Response};
 
+fn is_models_list_probe_path(request_path: &str) -> bool {
+    let path = request_path.split('?').next().unwrap_or(request_path);
+    matches!(path, "/v1/models" | "/models" | "/v1/v1/models")
+}
+
+fn should_persist_local_validation_error(
+    request_path: &str,
+    err: &super::local_validation::LocalValidationError,
+) -> bool {
+    if err.key_id.is_none() {
+        if err.status_code == 401 {
+            return false;
+        }
+        if err.status_code == 403 && is_models_list_probe_path(request_path) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 函数 `handle_gateway_request`
 ///
 /// 作者: gaohongshun
@@ -65,29 +85,31 @@ pub(crate) fn handle_gateway_request(mut request: Request) -> Result<(), String>
                     err.status_code,
                     None,
                 );
-                if let Some(storage) = super::open_storage() {
-                    super::write_request_log(
-                        &storage,
-                        super::request_log::RequestLogTraceContext {
-                            trace_id: Some(trace_id.as_str()),
-                            original_path: Some(request_path_for_log.as_str()),
-                            adapted_path: Some(request_path_for_log.as_str()),
-                            client_model: err.model_for_log.as_deref(),
-                            response_adapter: None,
-                            ..Default::default()
-                        },
-                        err.key_id.as_deref(),
-                        None,
-                        &request_path_for_log,
-                        &request_method_for_log,
-                        err.model_for_log.as_deref(),
-                        None,
-                        None,
-                        Some(err.status_code),
-                        super::request_log::RequestLogUsage::default(),
-                        Some(err.message.as_str()),
-                        None,
-                    );
+                if should_persist_local_validation_error(request_path_for_log.as_str(), &err) {
+                    if let Some(storage) = super::open_storage() {
+                        super::write_request_log(
+                            &storage,
+                            super::request_log::RequestLogTraceContext {
+                                trace_id: Some(trace_id.as_str()),
+                                original_path: Some(request_path_for_log.as_str()),
+                                adapted_path: Some(request_path_for_log.as_str()),
+                                client_model: err.model_for_log.as_deref(),
+                                response_adapter: None,
+                                ..Default::default()
+                            },
+                            err.key_id.as_deref(),
+                            None,
+                            &request_path_for_log,
+                            &request_method_for_log,
+                            err.model_for_log.as_deref(),
+                            None,
+                            None,
+                            Some(err.status_code),
+                            super::request_log::RequestLogUsage::default(),
+                            Some(err.message.as_str()),
+                            None,
+                        );
+                    }
                 }
                 let response_message = super::error_message_for_client(
                     super::prefers_raw_errors_for_tiny_http_request(&request),

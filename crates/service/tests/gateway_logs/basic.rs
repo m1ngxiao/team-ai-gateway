@@ -1172,3 +1172,94 @@ fn gateway_tolerates_non_ascii_turn_metadata_header() {
     );
     assert_eq!(status, 403, "response body: {body}");
 }
+
+#[test]
+fn gateway_skips_persisting_anonymous_missing_api_key_and_models_probe_errors() {
+    let _lock = test_env_guard();
+    let dir = new_test_dir("codexmanager-gateway-logs-anon-denoise");
+    let db_path: PathBuf = dir.join("codexmanager.db");
+    let _guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+
+    let get_http_raw = |addr: &str, path: &str, headers: &[(&str, &str)]| -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect server");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        std::io::Write::write_all(&mut stream, request.as_bytes()).expect("write get");
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut buf).expect("read get");
+        let status = buf
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<u16>().ok())
+            .expect("parse get status");
+        let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    };
+
+    let server = TestServer::start();
+
+    let (status_models_401, _) = get_http_raw(&server.addr, "/v1/models", &[]);
+    assert_eq!(status_models_401, 401);
+
+    let (status_resp_401, _) = post_http_raw(
+        &server.addr,
+        "/v1/responses",
+        r#"{"model":"gpt-5.3-codex","input":"hello"}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(status_resp_401, 401);
+
+    let (status_models_403, _) = get_http_raw(
+        &server.addr,
+        "/v1/models",
+        &[("Authorization", "Bearer invalid-platform-key")],
+    );
+    assert_eq!(status_models_403, 403);
+
+    thread::sleep(Duration::from_millis(150));
+    let storage = Storage::open(&db_path).expect("open db");
+    storage.init().expect("init schema");
+    let logs = storage
+        .list_request_logs(None, 100)
+        .expect("list request logs");
+    assert!(
+        logs.is_empty(),
+        "anonymous 401 and /v1/models 403 probes must not persist to request_logs, got {:?}",
+        logs.iter()
+            .map(|v| (&v.request_path, v.status_code, v.error.as_deref()))
+            .collect::<Vec<_>>()
+    );
+
+    let (status_resp_403, _) = post_http_raw(
+        &server.addr,
+        "/v1/responses",
+        r#"{"model":"gpt-5.3-codex","input":"hello"}"#,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer invalid-platform-key"),
+        ],
+    );
+    assert_eq!(status_resp_403, 403);
+
+    let mut after_logs = Vec::new();
+    for _ in 0..40 {
+        after_logs = storage
+            .list_request_logs(None, 100)
+            .expect("list request logs after 403");
+        if !after_logs.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(after_logs.len(), 1);
+    assert_eq!(after_logs[0].request_path, "/v1/responses");
+    assert_eq!(after_logs[0].status_code, Some(403));
+}

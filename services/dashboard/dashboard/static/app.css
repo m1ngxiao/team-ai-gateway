@@ -1640,6 +1640,10 @@ html[data-theme="dark"] select option {
   background: var(--rose-bar);
 }
 
+.swatch.sky {
+  background: var(--sky-bar);
+}
+
 .swatch.slate {
   background: var(--chart-cancel);
 }
@@ -1688,6 +1692,11 @@ html[data-theme="dark"] select option {
 
 .chart-bar-cancel {
   fill: var(--chart-cancel);
+}
+
+.chart-bar-policy {
+  fill: var(--sky-bar);
+  opacity: 0.78;
 }
 
 .chart-bar-sys {

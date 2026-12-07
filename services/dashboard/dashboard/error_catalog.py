@@ -20,7 +20,7 @@ LAYER_META = {
     "member_policy": {
         "label": "个人额度与配置",
         "owner": "成员侧 Key / 参数",
-        "description": "个人滚动 7 天 $240 额度用尽、单 Key 并发上限、Key 缺失或模型名不匹配。",
+        "description": "个人滚动 7 天 $480 额度用尽、单 Key 并发上限、Key 缺失或模型/参数配置错误（不计入系统异常与净成功率）。",
     },
     "client_cancelled": {
         "label": "客户端主动取消",
@@ -65,10 +65,10 @@ CATALOG = [
         "layer": "member_policy",
         "severity": "warn",
         "category": "rate_limited",
-        "title": "个人滚动 7 天 $240 额度已满 (429)",
-        "canonical": "专属 Key 滚动 7 天额度已达 $240 上限",
+        "title": "个人滚动 7 天 $480 额度已满 (429)",
+        "canonical": "专属 Key 滚动 7 天额度已达 $480 上限",
         "meaning": "当前成员专属 Key 在过去 168 小时内的累计已计费消耗达到 $480.00 上限，网关准入层暂停放行。",
-        "action": "无需更换模型或反复重试；在概览页「个人账户额度舱」查看下一笔历史消耗滑出 7 天窗口的释放时间。",
+        "action": "属于个人额度保护，不计入系统异常与净成功率；在概览页「个人账户额度舱」查看下一笔历史消耗滑出 7 天窗口的释放时间。",
     },
     {
         "signature": "key_concurrency_limit",
@@ -78,7 +78,7 @@ CATALOG = [
         "title": "触发单 Key 并发保护上限 (429)",
         "canonical": "当前专属 Key 并发请求数已达上限",
         "meaning": "同一专属 Key 已有请求正在生成（普通请求限单并发，AstraUltra 允许最多父请求+1子请求共 2 路）。",
-        "action": "请等待上一条回复输出结束，或在客户端停止旧任务后再发起新请求。",
+        "action": "属于单人并发保护，不计入系统异常与净成功率；请等待上一条回复结束或在客户端停止旧任务后再发送新请求。",
     },
     {
         "signature": "pool_cooldown",
@@ -98,7 +98,7 @@ CATALOG = [
         "title": "专属 API Key 已被停用 (403)",
         "canonical": "专属 API Key 处于停用或归档状态",
         "meaning": "客户端携带的专属 Key 在网关后台已被禁用。",
-        "action": "核对本地是否仍在使用旧测试 Key；如需恢复使用请联系团队管理员。",
+        "action": "属于成员 Key 状态拦截，不计入系统异常与净成功率；请核对是否误用旧 Key，如需启用请联系管理员。",
     },
     {
         "signature": "auth_missing_or_invalid",
@@ -108,7 +108,7 @@ CATALOG = [
         "title": "API Key 缺失或客户端配置有误 (401/403)",
         "canonical": "请求未携带有效专属 API Key",
         "meaning": "客户端未传入 Authorization 密钥、本地 auth.json 未配置 OPENAI_API_KEY，或密钥复制不完整。",
-        "action": "检查 Codex / IDE 配置与环境变量，确认已填入本人专属 Key 且无多余引号或空格。",
+        "action": "属于客户端配置问题，不计入系统异常与净成功率；请检查本地配置与环境变量，确认已填入本人专属 Key。",
     },
     {
         "signature": "upstream_overloaded",
@@ -158,7 +158,7 @@ CATALOG = [
         "title": "请求模型未收录或参数不兼容 (400/404)",
         "canonical": "模型 ID 未收录或客户端请求参数无效",
         "meaning": "客户端请求了本 GPT 网关未开放的模型名（如 Claude 模型名）或传入了不被支持的参数格式。",
-        "action": "前往「模型目录与气象」核对可用模型 Slug（如 gpt-6-astra、gpt-6.1-sol），Claude 模型请走专用入口。",
+        "action": "属于客户端参数/模型名配置问题，不计入系统异常与净成功率；请前往「模型目录与气象」核对可用模型 Slug。",
     },
     {
         "signature": "gateway_internal_error",
@@ -250,12 +250,13 @@ def _match_signature(status_code, text: str) -> str:
         return "pool_exhausted"
 
     if any(m in text for m in (
-        "weekly quota exhausted", "周额度已用尽", "quota limit exceeded",
+        "weekly quota exhausted", "api key quota exhausted", "周额度已用尽", "额度已用尽", "quota limit exceeded",
     )):
         return "key_weekly_quota_exhausted"
 
     if code == 429 and "account temporarily unavailable" not in text and any(m in text for m in (
-        "单并发", "per-key", "per key", "key concurrency", "max concurrent",
+        "单并发", "并发请求已达上限", "api key 并发", "key 并发", "单 key 并发",
+        "per-key", "per key", "key concurrency", "max concurrent",
         "concurrent request", "active request",
     )):
         return "key_concurrency_limit"

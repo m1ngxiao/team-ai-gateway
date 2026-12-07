@@ -37,7 +37,7 @@ const VIEW_META = {
 const LAYER_META = {
   gateway_pool: { label: "网关与共享号池", owner: "网关 / 容量迭代", tone: "rose", desc: "本地处理异常、3 号池并发打满或共享账号短冷却" },
   upstream_openai: { label: "OpenAI 上游波动", owner: "外部上游 / 网络", tone: "amber", desc: "官方模型容量繁忙、安全风控拦截或跨境流中断" },
-  member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$480 滚动周额度满、单人 3 并发排队超时或 Key / 模型名配置错误" },
+  member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$480 滚动周额度满、单 Key 并发上限或 Key / 模型参数配置有误，净成功率已剔除" },
   client_cancelled: { label: "客户端主动取消", owner: "正常手动停止", tone: "muted", desc: "IDE 点击 Stop 或本地断连（499），净成功率已剔除" },
 };
 
@@ -84,23 +84,23 @@ const ERROR_DICTIONARY_REF = [
   { signature: "key_weekly_quota_exhausted", layer: "member_policy", severity: "warn", codes: [429],
     title: "个人滚动 7 天 $480 额度已满 (429)",
     meaning: "成员专属 Key 过去 168 小时已计费消耗达到 $480.00 上限。",
-    action: "在概览「个人账户额度舱」查看下一笔账单滑出 7 天窗口的精确释放时间与金额。" },
+    action: "属于个人额度保护，不计入系统异常与净成功率；在概览「个人账户额度舱」查看下一笔账单释放时间。" },
   { signature: "key_concurrency_limit", layer: "member_policy", severity: "info", codes: [429],
     title: "触发单 Key 并发保护上限 (429)",
     meaning: "同一专属 Key 同时运行超过 3 并发上限，且 85 秒 FIFO 排队等待超时。",
-    action: "等待上一条请求返回完毕或先停止旧任务再发送新请求。" },
+    action: "属于单人并发保护，不计入系统异常与净成功率；等待上一条请求返回完毕或停止旧任务后再重试。" },
   { signature: "auth_missing_or_invalid", layer: "member_policy", severity: "info", codes: [401, 403],
     title: "API Key 缺失或客户端配置有误 (401/403)",
     meaning: "客户端未发送有效 Authorization 头或本地 auth.json 未正确配置 OPENAI_API_KEY。",
-    action: "检查本地环境变量与 auth.json，确认填入本人专属 Key 且没有多余字符。" },
+    action: "属于客户端配置问题，不计入系统异常与净成功率；请检查本地环境变量与 auth.json 中的专属 Key。" },
   { signature: "key_disabled", layer: "member_policy", severity: "info", codes: [403],
     title: "专属 API Key 已被停用 (403)",
     meaning: "所使用的 API Key 在网关后台处于禁用/归档状态。",
-    action: "核对是否误用了旧 Key；如需启用请联系团队管理员。" },
+    action: "属于成员 Key 状态拦截，不计入系统异常与净成功率；请核对是否误用旧 Key，如需启用请联系管理员。" },
   { signature: "model_or_param_invalid", layer: "member_policy", severity: "info", codes: [400, 404],
     title: "请求模型未收录或参数不兼容 (400/404)",
     meaning: "传入了本 GPT 网关未收录的模型 ID（如 Claude 模型名）或不支持的参数。",
-    action: "在「模型气象与价格」查看可用模型 Slug，Claude 模型请切至专用入口。" },
+    action: "属于客户端参数/模型名配置问题，不计入系统异常与净成功率；请在「模型气象与价格」查看可用模型 Slug。" },
   { signature: "gateway_internal_error", layer: "gateway_pool", severity: "critical", codes: [500],
     title: "中转站内部处理异常 (500)",
     meaning: "请求在网关本地路由或响应包装阶段返回了未预期 500 错误。",
@@ -759,6 +759,8 @@ function renderPulseStrip() {
   const netRate = todayH ? fmtPct(todayH.effective_success_rate ?? todayH.success_rate, 2) : "—";
   const rawRate = todayH ? fmtPct(todayH.success_rate, 2) : "—";
   const sysFails = todayH?.system_failed_count ?? todayH?.failed ?? 0;
+  const todayPolicy = policyCountOf(todayH);
+  const todayCancel = todayH?.client_cancelled_count || 0;
 
   const cacheHit = todayUsage && (todayUsage.input_tokens + todayUsage.cached_tokens) > 0
     ? (todayUsage.cached_tokens * 100) / todayUsage.input_tokens
@@ -770,14 +772,14 @@ function renderPulseStrip() {
       "kpi-card",
       el("span", "kpi-label", "今日系统净成功率"),
       el("span", `kpi-value num ${sysFails > 0 ? "tone-amber" : "tone-emerald"}`, netRate),
-      el("span", "kpi-sub num", `已剔除 499 取消 ${fmtInt(todayH?.client_cancelled_count || 0)} 次 · 原始 ${rawRate}`)
+      el("span", "kpi-sub num", `已剔除配置/额度 ${fmtInt(todayPolicy)} · 取消 ${fmtInt(todayCancel)} · 原始 ${rawRate}`)
     ),
     el(
       "div",
       "kpi-card",
       el("span", "kpi-label", "今日请求与系统异常"),
       el("span", "kpi-value num", `${fmtInt(todayH?.requests ?? todayUsage?.requests)} 次`),
-      el("span", "kpi-sub num", `今日活跃 ${activeTodayKeys} 人 · 异常 ${fmtInt(sysFails)} 次`)
+      el("span", "kpi-sub num", `今日活跃 ${activeTodayKeys} 人 · 系统异常 ${fmtInt(sysFails)} 次`)
     ),
     el(
       "div",
@@ -802,6 +804,13 @@ function renderPulseStrip() {
     ),
   ];
   strip.replaceChildren(...cards);
+}
+
+function policyCountOf(h) {
+  if (!h) return 0;
+  if (typeof h.member_policy_count === "number") return h.member_policy_count;
+  const found = (h.error_layers || []).find((x) => x.layer === "member_policy");
+  return found ? found.count || 0 : 0;
 }
 
 function renderTrendChart() {
@@ -842,11 +851,13 @@ function renderTrendChart() {
     const barX = xCenter - barW / 2;
     const req = day.requests || 0;
     const cancel = day.client_cancelled_count || 0;
-    const sysFail = day.system_failed_count ?? Math.max(0, (day.failed || 0) - cancel);
-    const ok = Math.max(0, req - cancel - sysFail);
+    const policy = policyCountOf(day);
+    const sysFail = day.system_failed_count ?? Math.max(0, (day.failed || 0) - cancel - policy);
+    const ok = Math.max(0, req - cancel - policy - sysFail);
 
     const hOk = (ok / maxReq) * plotH;
     const hCancel = (cancel / maxReq) * plotH;
+    const hPolicy = (policy / maxReq) * plotH;
     const hSys = (sysFail / maxReq) * plotH;
 
     const group = svgEl("g", { class: `chart-day-group${day.date === selectedErrorDate ? " is-selected" : ""}` });
@@ -861,6 +872,11 @@ function renderTrendChart() {
       yCursor -= hCancel;
       group.append(svgEl("rect", { class: "chart-bar-cancel", x: barX, y: yCursor, width: barW, height: hCancel }));
     }
+    if (hPolicy > 0.5) {
+      const visPolicyH = Math.max(2, hPolicy);
+      yCursor -= visPolicyH;
+      group.append(svgEl("rect", { class: "chart-bar-policy", x: barX, y: yCursor, width: barW, height: visPolicyH }));
+    }
     if (hSys > 0.5) {
       const visH = Math.max(2.5, hSys);
       yCursor -= visH;
@@ -869,7 +885,7 @@ function renderTrendChart() {
 
     const eff = day.requests ? (day.effective_success_rate ?? day.success_rate) : 100;
     const lineY = padT + plotH * (1 - clamp(eff, 0, 100) / 100);
-    ratePoints.push({ x: xCenter, y: lineY, day, eff, sysFail, cancel });
+    ratePoints.push({ x: xCenter, y: lineY, day, eff, sysFail, policy, cancel });
 
     if (idx % 2 === 0 || idx === days.length - 1) {
       group.append(
@@ -878,7 +894,7 @@ function renderTrendChart() {
     }
 
     const updateCaption = () => {
-      caption.textContent = `${day.date}：总请求 ${fmtInt(req)} · 系统净成功率 ${fmtPct(eff, 2)} · 网关/上游/配置异常 ${fmtInt(sysFail)} · 主动取消 ${fmtInt(cancel)}（点击查看诊断）`;
+      caption.textContent = `${day.date}：总请求 ${fmtInt(req)} · 系统净成功率 ${fmtPct(eff, 2)} · 网关/上游异常 ${fmtInt(sysFail)} · 个人额度/配置 ${fmtInt(policy)} · 主动取消 ${fmtInt(cancel)}（点击查看诊断）`;
     };
     group.addEventListener("mouseenter", updateCaption);
     group.addEventListener("click", () => {
@@ -1036,19 +1052,25 @@ function renderOverviewErrorDigest() {
     )
   );
 
-  const sigs = (summary.signatures || []).slice(0, 6);
-  if (!sigs.length) {
+  const sysSigs = (summary.signatures || [])
+    .filter((s) => s.layer === "gateway_pool" || s.layer === "upstream_openai")
+    .slice(0, 6);
+  if (!sysSigs.length) {
+    const policyCnt = layerMap.member_policy || 0;
+    const emptyDesc = policyCnt > 0
+      ? `累计处理 ${fmtInt(summary.requests)} 次请求；另有个人额度/客户端配置拦截 ${fmtInt(policyCnt)} 次（不计入系统异常，可切至「报错归因」页自查）。`
+      : `累计处理 ${fmtInt(summary.requests)} 次请求，可切换「昨天」或「近 7 天」回顾历史诊断记录。`;
     digestWrap.replaceChildren(
       el(
         "div",
         "empty-state",
         el("strong", "", "该时段中转站与共享池运行零异常"),
-        el("p", "", `累计处理 ${fmtInt(summary.requests)} 次请求，可切换「昨天」或「近 7 天」回顾历史诊断记录。`)
+        el("p", "", emptyDesc)
       )
     );
     return;
   }
-  digestWrap.replaceChildren(...sigs.map((s) => buildSignatureCard(s, true)));
+  digestWrap.replaceChildren(...sysSigs.map((s) => buildSignatureCard(s, true)));
 }
 
 /* ---------- Render: View 2 (#errors) Full Daily Error Observatory ---------- */
@@ -1084,7 +1106,7 @@ function renderErrorsView() {
   const yestDate = days[1]?.date || "";
   dayStrip.replaceChildren(
     ...days.map((d) => {
-      const sysFail = d.system_failed_count ?? Math.max(0, (d.failed || 0) - (d.client_cancelled_count || 0));
+      const sysFail = d.system_failed_count ?? Math.max(0, (d.failed || 0) - (d.client_cancelled_count || 0) - policyCountOf(d));
       const label = d.date === todayDate ? `今天 ${d.date.slice(5)}` : d.date === yestDate ? `昨天 ${d.date.slice(5)}` : d.date.slice(5);
       const pill = el(
         "button",

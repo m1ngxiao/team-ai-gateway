@@ -34,6 +34,7 @@ def test_official_windows_and_whitelist(sample):
     (504, None, "timeout"),
     (499, "connection interrupted", "client_cancelled"),
     (502, "Transport error: connection reset", "network_error"),
+    (502, "response write failed: upstream stream read failed", "network_error"),
     (502, "server_is_overloaded", "upstream_overloaded"),
     (400, "invalid request", "invalid_request"),
     (500, "upstream error", "upstream_error"),
@@ -50,6 +51,9 @@ def test_request_health_counts_success_categories_and_daily_history_without_raw_
     assert today["requests"] == 4
     assert today["success"] == 2 and today["failed"] == 2
     assert today["success_rate"] == 50.0
+    assert today["member_policy_count"] == 1
+    assert today["system_failed_count"] == 1
+    assert today["effective_success_rate"] == 66.67
     assert today["average_duration_ms"] == 1500.0
     assert today["average_first_response_ms"] == 400.0
     categories = {item["kind"]: item["count"] for item in today["error_categories"]}

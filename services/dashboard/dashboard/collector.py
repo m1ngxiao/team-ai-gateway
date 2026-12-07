@@ -21,7 +21,7 @@ from .models import Snapshot
 from .account_details import credits_details, email_from_label, positive_int, timestamp
 from .catalog import CATALOG_COLUMNS, collect_catalog, key_metadata, public_text
 from .error_catalog import (
-    ERROR_LAYERS, SEVERITY_RANK, _is_transport_or_timeout_exhaustion, classify_failure, safe_failure_message,
+    ERROR_LAYERS, SEVERITY_RANK, classify_failure, safe_failure_message,
 )
 
 LOG = logging.getLogger("collector")
@@ -67,7 +67,7 @@ ALLOWED_COLUMNS = {
     "api_keys": {"id", "name", "status", "created_at", "last_used_at", "rotation_strategy", "model_slug", "account_group_filter", "upstream_provider"},
     "api_key_profiles": {"key_id", "protocol_type", "default_model"},
     "api_key_quota_limits": {"key_id", "quota_limit_tokens"},
-    "request_logs": {"id", "key_id", "account_id", "model", "status_code", "error", "duration_ms", "first_response_ms", "created_at"},
+    "request_logs": {"id", "key_id", "account_id", "model", "original_path", "status_code", "error", "duration_ms", "first_response_ms", "created_at"},
     "key_usage_hourly": {"key_id", "hour_start", "cost_cents"},
     "key_quota_state": {"key_id", "epoch_at"},
     "request_token_stats": {"request_log_id", "key_id", "account_id", "model", "usage_included", "created_at", "actual_source_kind",
@@ -82,55 +82,12 @@ ALLOWED_COLUMNS = {
 
 def request_error_category(status_code, error):
     """Reduce a failed request to a safe, useful operational category."""
-    code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
-    text = str(error or "").casefold()
-    if any(marker in text for marker in (
-        "cyber_policy", "cybersecurity", "content_policy", "usage policy", "safety_system",
-    )):
-        return "upstream_error"
-    if code in {401, 403} or any(marker in text for marker in (
-        "missing api key", "invalid api key", "unauthorized", "forbidden",
-        "缺少 api key", "鉴权失败", "认证失败", "配置错误：未配置",
-    )):
-        return "auth_error"
-    if any(marker in text for marker in (
-        "no available account", "no_available_account", "无可用账号",
-        "account pool exhausted", "no healthy account",
-    )):
-        transport_kind = _is_transport_or_timeout_exhaustion(text)
-        if transport_kind == "timeout":
-            return "timeout"
-        if transport_kind == "network":
-            return "network_error"
-        return "no_available_account"
-    if code == 429 or any(marker in text for marker in (
-        "rate limit", "rate_limited", "too many requests", "account temporarily unavailable",
-        "限流", "账号暂时不可用",
-    )):
-        return "rate_limited"
-    if code in {408, 504} or any(marker in text for marker in (
-        "timeout", "timed out", "deadline exceeded", "超时",
-    )):
-        return "timeout"
-    if code == 499 or any(marker in text for marker in (
-        "broken pipe", "client disconnected", "client cancelled", "client canceled",
-        "downstream disconnect", "response write failed", "客户端取消", "客户端中断",
-    )):
-        return "client_cancelled"
-    if any(marker in text for marker in (
-        "server_is_overloaded", "overloaded", "over capacity", "服务繁忙", "上游繁忙",
-    )):
-        return "upstream_overloaded"
-    if any(marker in text for marker in (
-        "transport error", "error sending request", "connection reset", "connection refused",
-        "unexpected eof", "network error", "dns error", "连接中断", "网络错误", "连接失败",
-    )):
-        return "network_error"
-    if code is not None and 400 <= code <= 499:
-        return "invalid_request"
-    if code is not None and 500 <= code <= 599:
-        return "upstream_error"
-    return "unknown_error"
+    return classify_failure(status_code, error)["category"]
+
+
+def request_error_layer(status_code, error):
+    """Map a failed request to its deterministic diagnostic responsibility layer."""
+    return classify_failure(status_code, error)["layer"]
 
 
 def failure_message(status_code, error):
@@ -230,17 +187,29 @@ def _safe_public_model(value, public_models):
     return None
 
 
+def _anonymous_probe_filter_sql(include_key: bool, include_original_path: bool) -> str:
+    if not include_key:
+        return ""
+    if include_original_path:
+        return (
+            " AND NOT (key_id IS NULL AND (status_code = 401"
+            " OR (status_code = 403 AND original_path IN ('/v1/models', '/models', '/v1/v1/models'))))"
+        )
+    return " AND NOT (key_id IS NULL AND status_code = 401)"
+
+
 def collect_recent_failures(connection, start, end, secret, account_labels, key_labels, public_models):
-    include_key = include_account = include_model = include_duration = True
+    include_key = include_account = include_model = include_duration = include_original_path = True
     while True:
         key_expr = "key_id" if include_key else "NULL AS key_id"
         acct_expr = "account_id" if include_account else "NULL AS account_id"
         model_expr = "model" if include_model else "NULL AS model"
         dur_expr = "duration_ms" if include_duration else "NULL AS duration_ms"
+        noise_filter = _anonymous_probe_filter_sql(include_key, include_original_path)
         sql = f"""
           SELECT created_at, status_code, error, {model_expr}, {dur_expr}, {key_expr}, {acct_expr}
           FROM request_logs
-          WHERE created_at >= ? AND created_at < ? AND NOT (status_code >= 200 AND status_code <= 299)
+          WHERE created_at >= ? AND created_at < ? AND NOT (status_code >= 200 AND status_code <= 299){noise_filter}
           ORDER BY created_at DESC LIMIT 200
         """
         try:
@@ -252,6 +221,9 @@ def collect_recent_failures(connection, start, end, secret, account_labels, key_
                 return []
             if include_key and "no such column: key_id" in msg:
                 include_key = False
+                continue
+            if include_original_path and "no such column: original_path" in msg:
+                include_original_path = False
                 continue
             if include_account and "no such column: account_id" in msg:
                 include_account = False
@@ -376,7 +348,7 @@ def read_authorizer(action, table, column, database, trigger):
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_FUNCTION:
         return sqlite3.SQLITE_OK if column.lower() in {
-            "sum", "count", "coalesce", "max", "min", "request_error_category",
+            "sum", "count", "coalesce", "max", "min", "request_error_category", "request_error_layer",
         } else sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_DENY
 
@@ -394,7 +366,15 @@ def source_connection(path: Path):
                 return request_error_category(status_code, error)
             return cached_category(status_code, error)
 
+        cached_layer = lru_cache(maxsize=1024, typed=True)(request_error_layer)
+
+        def layer(status_code, error):
+            if isinstance(error, (str, bytes)) and len(error) > 2048:
+                return request_error_layer(status_code, error)
+            return cached_layer(status_code, error)
+
         connection.create_function("request_error_category", 2, category, deterministic=True)
+        connection.create_function("request_error_layer", 2, layer, deterministic=True)
         connection.execute("PRAGMA query_only=ON")
         connection.set_authorizer(read_authorizer)
         deadline = time.monotonic() + 8
@@ -598,7 +578,7 @@ def _request_health_day():
         "requests": 0,
         "success": 0,
         "error_categories": {kind: 0 for kind in REQUEST_ERROR_KINDS},
-        "error_layers": None,
+        "error_layers": {layer: 0 for layer in ERROR_LAYERS},
         "signatures": {},
         "failure_statuses": {},
         "duration_total": 0.0,
@@ -700,13 +680,19 @@ def _request_health_summary(day_states):
         if state["last_failure_at"] is not None:
             last_failure_at = max(last_failure_at or 0, state["last_failure_at"])
     failed = max(0, requests - success)
-    cancelled = min(failed, categories["client_cancelled"])
-    system_failed = max(0, failed - cancelled)
-    effective_denom = max(0, requests - cancelled)
+    cancelled = min(failed, layers["client_cancelled"])
+    member_policy = min(max(0, failed - cancelled), layers["member_policy"])
+    system_failed = max(0, failed - cancelled - member_policy)
+    effective_denom = max(0, requests - cancelled - member_policy)
     effective_rate = float(round(success * 100 / effective_denom, 2)) if effective_denom else (100.0 if requests else 0.0)
     ordered_sigs = sorted(
         sig_merged.values(),
-        key=lambda item: (SEVERITY_RANK.get(item["severity"], 9), -item["count"], item["signature"]),
+        key=lambda item: (
+            0 if item["layer"] in {"gateway_pool", "upstream_openai"} else 1,
+            SEVERITY_RANK.get(item["severity"], 9),
+            -item["count"],
+            item["signature"],
+        ),
     )[:25]
     signatures_out = [
         {
@@ -734,6 +720,7 @@ def _request_health_summary(day_states):
         "success_rate": float(round(success * 100 / requests, 2)) if requests else 0.0,
         "effective_success_rate": effective_rate,
         "client_cancelled_count": cancelled,
+        "member_policy_count": member_policy,
         "system_failed_count": system_failed,
         "error_categories": [{"kind": kind, "count": categories[kind]} for kind in REQUEST_ERROR_KINDS],
         "error_layers": [{"layer": layer, "count": layers[layer]} for layer in ERROR_LAYERS],
@@ -749,16 +736,19 @@ def _request_health_summary(day_states):
 
 def collect_request_health(connection, today, end, public_models=frozenset()):
     """Aggregate retained request outcomes and 14d error signatures without exposing raw secrets."""
-    include_duration = include_first_response = True
+    include_duration = include_first_response = include_key = include_original_path = True
     while True:
         duration_total = ("MAX(COALESCE(duration_ms,0),0)" if include_duration else "0")
         duration_present = ("duration_ms IS NOT NULL" if include_duration else "0")
         first_total = ("MAX(COALESCE(first_response_ms,0),0)" if include_first_response else "0")
         first_present = ("first_response_ms IS NOT NULL" if include_first_response else "0")
+        noise_filter = _anonymous_probe_filter_sql(include_key, include_original_path)
         summary_sql = f"""
           SELECT CAST((created_at + 28800) / 86400 AS INTEGER) AS day_id,
             CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
               THEN request_error_category(status_code,error) END AS category,
+            CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
+              THEN request_error_layer(status_code,error) END AS layer,
             CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
               THEN status_code END AS failure_status,
             COUNT(*) AS requests,
@@ -773,20 +763,27 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
               THEN 1 ELSE 0 END) AS first_response_count,
             MAX(CASE WHEN status_code >= 200 AND status_code <= 299 THEN created_at END) AS last_success_at,
             MAX(CASE WHEN NOT (status_code >= 200 AND status_code <= 299) THEN created_at END) AS last_failure_at
-          FROM request_logs WHERE created_at < ?
-          GROUP BY day_id,category,failure_status ORDER BY day_id
+          FROM request_logs WHERE created_at < ?{noise_filter}
+          GROUP BY day_id,category,layer,failure_status ORDER BY day_id
         """
         try:
             summary_rows = connection.execute(summary_sql, (end,)).fetchall()
             break
         except sqlite3.OperationalError as exc:
-            if str(exc) == "no such table: request_logs":
+            msg = str(exc)
+            if msg == "no such table: request_logs":
                 return None
-            if include_duration and str(exc) == "no such column: duration_ms":
+            if include_duration and "no such column: duration_ms" in msg:
                 include_duration = False
                 continue
-            if include_first_response and str(exc) == "no such column: first_response_ms":
+            if include_first_response and "no such column: first_response_ms" in msg:
                 include_first_response = False
+                continue
+            if include_key and "no such column: key_id" in msg:
+                include_key = False
+                continue
+            if include_original_path and "no such column: original_path" in msg:
+                include_original_path = False
                 continue
             raise
 
@@ -809,6 +806,10 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
             if category not in state["error_categories"]:
                 category = "unknown_error"
             state["error_categories"][category] += requests
+            layer = row["layer"]
+            if layer not in state["error_layers"]:
+                layer = CATEGORY_FALLBACK_LAYER.get(category, "upstream_openai")
+            state["error_layers"][layer] += requests
             status_code = row["failure_status"]
             if type(status_code) is int and 100 <= status_code <= 599:
                 state["failure_statuses"][status_code] = state["failure_statuses"].get(status_code, 0) + requests
@@ -821,16 +822,19 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
     history_start_id = today_id - REQUEST_HEALTH_HISTORY_DAYS + 1
     history_start_ts = history_start_id * 86400 - 8 * 3600
 
-    include_sig_model = include_sig_key = True
+    include_sig_model = True
+    include_sig_key = include_key
+    include_sig_original_path = include_original_path
     while True:
         model_expr = "model" if include_sig_model else "NULL AS model"
         key_expr = "key_id" if include_sig_key else "NULL AS key_id"
+        sig_noise_filter = _anonymous_probe_filter_sql(include_sig_key, include_sig_original_path)
         sig_sql = f"""
           SELECT CAST((created_at + 28800) / 86400 AS INTEGER) AS day_id,
                  status_code, error, {model_expr}, {key_expr}, created_at
           FROM request_logs
           WHERE created_at >= ? AND created_at < ?
-            AND NOT (status_code >= 200 AND status_code <= 299)
+            AND NOT (status_code >= 200 AND status_code <= 299){sig_noise_filter}
           ORDER BY created_at ASC
         """
         try:
@@ -844,6 +848,9 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
             if include_sig_key and "no such column: key_id" in msg:
                 include_sig_key = False
                 continue
+            if include_sig_original_path and "no such column: original_path" in msg:
+                include_sig_original_path = False
+                continue
             sig_rows = []
             break
 
@@ -852,11 +859,8 @@ def collect_request_health(connection, today, end, public_models=frozenset()):
         if day_id < history_start_id or day_id > today_id:
             continue
         state = states.setdefault(day_id, _request_health_day())
-        if state["error_layers"] is None:
-            state["error_layers"] = {layer: 0 for layer in ERROR_LAYERS}
         code = row["status_code"] if type(row["status_code"]) is int and 100 <= row["status_code"] <= 599 else None
         diag = classify_failure(code, row["error"])
-        state["error_layers"][diag["layer"]] += 1
         model_name = _safe_public_model(row["model"], public_models)
         raw_key = row["key_id"] if isinstance(row["key_id"], str) and row["key_id"] else None
         occurred_at = safe_number(row["created_at"])
@@ -895,7 +899,8 @@ def collect_account_health(connection, today_ts, week_ts, end):
           SELECT account_id,
             SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_requests,
             SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS today_success,
-            SUM(CASE WHEN created_at >= ? AND status_code = 499 THEN 1 ELSE 0 END) AS today_cancelled,
+            SUM(CASE WHEN created_at >= ? AND NOT (status_code >= 200 AND status_code <= 299)
+              AND request_error_layer(status_code, error) IN ('client_cancelled', 'member_policy') THEN 1 ELSE 0 END) AS today_cancelled,
             COUNT(*) AS week_requests,
             MAX(created_at) AS last_used_at
           FROM request_logs
@@ -927,12 +932,14 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
           SELECT model,
             SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_requests,
             SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS today_success,
-            SUM(CASE WHEN created_at >= ? AND status_code = 499 THEN 1 ELSE 0 END) AS today_cancelled,
+            SUM(CASE WHEN created_at >= ? AND NOT (status_code >= 200 AND status_code <= 299)
+              AND request_error_layer(status_code, error) IN ('client_cancelled', 'member_policy') THEN 1 ELSE 0 END) AS today_cancelled,
             SUM(CASE WHEN created_at >= ? AND error IS NOT NULL AND error <> ''
               AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS today_overloads,
             COUNT(*) AS week_requests,
             SUM(CASE WHEN status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS week_success,
-            SUM(CASE WHEN status_code = 499 THEN 1 ELSE 0 END) AS week_cancelled,
+            SUM(CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
+              AND request_error_layer(status_code, error) IN ('client_cancelled', 'member_policy') THEN 1 ELSE 0 END) AS week_cancelled,
             SUM(CASE WHEN error IS NOT NULL AND error <> ''
               AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS week_overloads
           FROM request_logs

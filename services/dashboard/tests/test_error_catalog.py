@@ -15,6 +15,9 @@ from dashboard.models import Snapshot
         (503, "无可用账号(no available account); kind=no_available_account_exhausted; attempted=auth0|abc::cgpt=123; last_attempt=generation retry budget exhausted: shared pool limit", "pool_exhausted", "gateway_pool"),
         (429, "API Key 周额度已用尽（滚动 7 天）(api key weekly quota exhausted: used 24000 cents, limit 24000 cents)", "key_weekly_quota_exhausted", "member_policy"),
         (429, "请求触发单 Key 单并发限制", "key_concurrency_limit", "member_policy"),
+        (429, "API Key 并发请求已达上限，请稍后重试", "key_concurrency_limit", "member_policy"),
+        (429, "API Key 额度已用尽(api key quota exhausted: used 100, limit 100)", "key_weekly_quota_exhausted", "member_policy"),
+        (502, "response write failed: upstream stream read failed", "upstream_stream_interrupted", "upstream_openai"),
         (429, "account temporarily unavailable; kind=bound_account_cooldown; retry_after=18s; account_id=auth0|secret", "pool_cooldown", "gateway_pool"),
         (403, "API Key 已禁用(api key disabled)", "key_disabled", "member_policy"),
         (401, "缺少 API Key(missing api key)", "auth_missing_or_invalid", "member_policy"),
@@ -107,3 +110,65 @@ def test_catalog_entries_complete():
     entries = public_catalog_entries()
     assert len(entries) == 16
     assert len({e["signature"] for e in entries}) == 16
+
+
+def test_error_catalog_has_no_stale_240_copy():
+    import dashboard.error_catalog as ec
+    from pathlib import Path
+    text = Path(ec.__file__).read_text(encoding="utf-8")
+    assert "$240" not in text
+
+
+def test_member_policy_excluded_from_system_failures_and_anon_probes_filtered(sample):
+    with sqlite3.connect(sample["db"]) as db:
+        db.execute("ALTER TABLE request_logs ADD COLUMN key_id TEXT")
+        db.execute("ALTER TABLE request_logs ADD COLUMN account_id TEXT")
+        db.execute("ALTER TABLE request_logs ADD COLUMN model TEXT")
+        db.execute("ALTER TABLE request_logs ADD COLUMN original_path TEXT")
+        db.execute("DELETE FROM request_logs")
+        rows = [
+            (201, None, sample["canary"], 200, 1200, 300, sample["day"] + 10, "internal-key-a", "internal-account", "gpt-6-astra", "/v1/responses"),
+            (202, None, sample["canary"], 200, 1400, 350, sample["day"] + 15, "internal-key-a", "internal-account", "gpt-6-astra", "/v1/responses"),
+            (203, "缺少 API Key(missing api key)", None, 401, 2, None, sample["day"] + 20, None, None, None, "/v1/models"),
+            (204, "缺少 API Key(missing api key)", None, 401, 2, None, sample["day"] + 25, None, None, None, "/v1/models"),
+            (205, "配置错误：未配置auth.json的OPENAI_API_KEY(invalid api key)", None, 403, 2, None, sample["day"] + 26, None, None, None, "/v1/models"),
+            (206, "API Key 并发请求已达上限，请稍后重试", None, 429, 10, None, sample["day"] + 30, "internal-key-a", None, "gpt-6-astra", "/v1/responses"),
+            (207, "model_not_found: auto-flash", None, 404, 5, None, sample["day"] + 35, "internal-key-a", None, "auto-flash", "/v1/responses"),
+            (208, "连接中断（可能是网络波动或客户端主动取消）", sample["canary"], 499, 500, None, sample["day"] + 40, "internal-key-a", "internal-account", "gpt-6-astra", "/v1/responses"),
+            (209, "response write failed: upstream stream read failed", sample["canary"], 502, 800, None, sample["day"] - 86300, "internal-key-a", "internal-account", "gpt-6-astra", "/v1/responses"),
+        ]
+        db.executemany(
+            "INSERT INTO request_logs(id,error,upstream_url,status_code,duration_ms,first_response_ms,created_at,key_id,account_id,model,original_path) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+    snap = collect(sample["config"], sample["now"])
+    Snapshot.model_validate(snap)
+
+    today = snap["request_health"]["today"]
+    assert today["requests"] == 5
+    assert today["success"] == 2
+    assert today["failed"] == 3
+    assert today["member_policy_count"] == 2
+    assert today["client_cancelled_count"] == 1
+    assert today["system_failed_count"] == 0
+    assert today["effective_success_rate"] == 100.0
+    layers = {item["layer"]: item["count"] for item in today["error_layers"]}
+    assert layers == {"gateway_pool": 0, "upstream_openai": 0, "member_policy": 2, "client_cancelled": 1}
+    sig_map = {item["signature"]: item for item in today["signatures"]}
+    assert "key_concurrency_limit" in sig_map
+    assert sig_map["key_concurrency_limit"]["layer"] == "member_policy"
+    assert "pool_cooldown" not in sig_map
+
+    yesterday = snap["request_health"]["days"][-2]
+    assert yesterday["system_failed_count"] == 1
+    assert yesterday["client_cancelled_count"] == 0
+    y_cats = {item["kind"]: item["count"] for item in yesterday["error_categories"]}
+    assert y_cats["network_error"] == 1
+    assert y_cats["client_cancelled"] == 0
+
+    assert all(f["status_code"] != 401 for f in snap["recent_failures"])
+    assert any(f["signature"] == "key_concurrency_limit" for f in snap["recent_failures"])
+
+    astra = next(w for w in snap["model_weather"] if w["model"] == "gpt-6-astra")
+    assert astra["today_success_rate"] == 100.0
+    assert astra["status"] == "smooth"
