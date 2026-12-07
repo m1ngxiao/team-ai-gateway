@@ -359,20 +359,56 @@ class Gateway:
         finally:
             connection.close()
 
-    def model_catalog(self, key_id, secret, version, *, require_fresh=True):
+    @staticmethod
+    def _official_cache_freshness(cache_dir, key_id, version, max_age=600.0):
+        cache_dir = Path(cache_dir)
+        preferred = cache_dir / (hashlib.sha256(key_id.encode()).hexdigest() + '.json')
+        candidates = []
+        if preferred.exists():
+            candidates.append(preferred)
+        try:
+            for item in sorted(cache_dir.glob('*.json')):
+                if item != preferred:
+                    candidates.append(item)
+        except OSError:
+            pass
+        found_valid = False
+        now = time.time()
+        for path in candidates:
+            try:
+                cache = json.loads(path.read_text())
+                age = now - snapshot_timestamp(cache['fetched_at'])
+                client_version = cache['client_version']
+            except (KeyError, ValueError, OSError, TypeError):
+                continue
+            found_valid = True
+            if client_version == version and -60 <= age <= max_age:
+                return 'fresh'
+        return 'stale' if found_valid else 'unavailable'
+
+    def model_catalog(self, key_id, secret, version, *, require_fresh=True,
+                      swr_wait_seconds=30.0, swr_poll_interval=0.5):
         raw, _ = fetch(self.local, self.config['gateway_url'] + '/v1/models',
                        headers={'Authorization': 'Bearer ' + secret}, timeout=90)
         value = json.loads(raw)
         validate_catalog(value)
         if require_fresh:
-            path = Path(self.config['official_cache_dir']) / (hashlib.sha256(key_id.encode()).hexdigest() + '.json')
-            try:
-                cache = json.loads(path.read_text())
-                age = time.time() - snapshot_timestamp(cache['fetched_at'])
-                if cache['client_version'] != version or age > 600 or age < -60:
-                    raise SyncError('official_catalog_not_fresh')
-            except (KeyError, ValueError, OSError, TypeError):
-                raise SyncError('official_cache_unavailable') from None
+            cache_dir = Path(self.config['official_cache_dir'])
+            status = self._official_cache_freshness(cache_dir, key_id, version)
+            if status != 'fresh':
+                deadline = time.monotonic() + swr_wait_seconds
+                while time.monotonic() < deadline:
+                    time.sleep(swr_poll_interval)
+                    status = self._official_cache_freshness(cache_dir, key_id, version)
+                    if status == 'fresh':
+                        raw, _ = fetch(self.local, self.config['gateway_url'] + '/v1/models',
+                                       headers={'Authorization': 'Bearer ' + secret}, timeout=90)
+                        value = json.loads(raw)
+                        validate_catalog(value)
+                        return value
+                if status == 'unavailable':
+                    raise SyncError('official_cache_unavailable')
+                raise SyncError('official_catalog_not_fresh')
         return value
 
     def response(self, payload):

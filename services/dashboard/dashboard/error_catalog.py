@@ -125,7 +125,7 @@ CATALOG = [
         "layer": "upstream_openai",
         "severity": "info",
         "category": "upstream_error",
-        "title": "OpenAI 官方安全策略拦截 (502)",
+        "title": "OpenAI 官方安全策略拦截 (400/502)",
         "canonical": "触发 OpenAI 上游安全策略拦截 (cyber_policy)",
         "meaning": "提示词触发了 OpenAI 官方的安全或网络安全风控规则（cyber_policy），并非中转站本地屏蔽。",
         "action": "可在提示词中补充合法研发/调试/性能分析语境，或拆解可能引发误报的代码片段后重试。",
@@ -205,8 +205,26 @@ _LAST_ATTEMPT_RE = re.compile(
 )
 
 
+def _is_transport_or_timeout_exhaustion(text: str):
+    if "skipped(" in text or "generation retry budget exhausted" in text or "last_attempt=" not in text:
+        return None
+    if any(m in text for m in ("timed out", "timeout", "deadline exceeded", "超时")):
+        return "timeout"
+    if any(m in text for m in (
+        "error sending request", "connect error", "connection reset",
+        "connection refused", "transport error",
+    )):
+        return "network"
+    return None
+
+
 def _match_signature(status_code, text: str) -> str:
     code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
+
+    if any(m in text for m in (
+        "cyber_policy", "cybersecurity", "content_policy", "usage policy", "safety_system",
+    )):
+        return "upstream_cyber_policy"
 
     if code == 499 or any(m in text for m in (
         "broken pipe", "client disconnected", "client cancelled", "client canceled",
@@ -224,6 +242,11 @@ def _match_signature(status_code, text: str) -> str:
         "no available account", "no_available_account", "无可用账号",
         "account pool exhausted", "no healthy account",
     )):
+        transport_kind = _is_transport_or_timeout_exhaustion(text)
+        if transport_kind == "timeout":
+            return "upstream_timeout"
+        if transport_kind == "network":
+            return "upstream_stream_interrupted"
         return "pool_exhausted"
 
     if any(m in text for m in (

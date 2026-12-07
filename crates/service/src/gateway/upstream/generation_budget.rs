@@ -18,6 +18,7 @@ thread_local! {
 #[derive(Default)]
 struct SendState {
     sent: usize,
+    first_credited: bool,
     backup_started_at: Option<usize>,
     reserved_backup: Option<dynamic_pool::RetryReservation>,
     closed: bool,
@@ -115,7 +116,10 @@ impl GenerationBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = self.local_check(&state).and_then(|()| {
             if state.sent == 0 {
-                dynamic_pool::record_first_generation(&self.pool, &self.model);
+                if !state.first_credited {
+                    state.first_credited = true;
+                    dynamic_pool::record_first_generation(&self.pool, &self.model);
+                }
             } else {
                 let mut token = state
                     .reserved_backup
@@ -145,6 +149,30 @@ impl GenerationBudget {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sent
+    }
+
+    /// Refunds a send slot when transport failed during TCP/proxy connection
+    /// setup (`reqwest::Error::is_connect()`), before any HTTP bytes could
+    /// reach the upstream generation server.
+    pub(crate) fn refund_unconnected_send(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sent == 0 {
+            return;
+        }
+        let was_retry = state.sent > 1;
+        state.sent -= 1;
+        if was_retry && !self.pool.is_empty() {
+            dynamic_pool::refund_unconnected_retry(&self.pool, &self.model);
+        }
+        log::info!(
+            "event=gateway_generation_send_refunded_connect_error trace_id={} model={} remaining_sent={}",
+            self.trace_id,
+            self.model,
+            state.sent
+        );
     }
 
     fn reserve_backup_send(&self) -> bool {

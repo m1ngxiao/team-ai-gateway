@@ -112,17 +112,31 @@ pub(in super::super) fn send_timeout(
     deadline: Option<Instant>,
     is_stream: bool,
 ) -> Option<Duration> {
-    if is_stream {
+    let base = if is_stream {
         let configured = super::super::super::upstream_stream_timeout();
-        return match (configured, remaining(deadline)) {
+        match (configured, remaining(deadline)) {
             (Some(configured), Some(remaining)) => Some(configured.min(remaining)),
             (Some(configured), None) => Some(configured),
             (None, Some(remaining)) => Some(remaining),
             (None, None) => None,
         }
-        .map(|timeout| timeout.max(Duration::from_millis(1)));
-    }
-    remaining(deadline).map(|remaining| remaining.max(Duration::from_millis(1)))
+    } else {
+        remaining(deadline)
+    };
+    base.map(|timeout| timeout.max(Duration::from_millis(1)))
+}
+
+pub(in super::super) fn response_headers_timeout(
+    deadline: Option<Instant>,
+    is_stream: bool,
+) -> Option<Duration> {
+    let base = send_timeout(deadline, is_stream);
+    let capped = match (base, super::super::super::upstream_response_headers_timeout()) {
+        (Some(base), Some(headers_cap)) => Some(base.min(headers_cap)),
+        (None, Some(headers_cap)) => Some(headers_cap),
+        (base, None) => base,
+    };
+    capped.map(|timeout| timeout.max(Duration::from_millis(1)))
 }
 
 #[cfg(test)]

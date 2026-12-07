@@ -141,6 +141,34 @@ fn exhausted_gateway_error_for_log(
     parts.join("; ")
 }
 
+fn classify_exhausted_transport_status(
+    attempted_count: usize,
+    skipped_cooldown: usize,
+    skipped_inflight: usize,
+    last_attempt_error: Option<&str>,
+) -> Option<(u16, String)> {
+    if attempted_count == 0 || skipped_cooldown > 0 || skipped_inflight > 0 {
+        return None;
+    }
+    let last_err = last_attempt_error.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = last_err.to_ascii_lowercase();
+    if lower.contains("generation retry budget exhausted") || lower.contains("overloaded") {
+        return None;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline exceeded") {
+        return Some((504, last_err.to_string()));
+    }
+    if lower.contains("error sending request")
+        || lower.contains("connect error")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("transport error")
+    {
+        return Some((502, format!("upstream error: {last_err}")));
+    }
+    None
+}
+
 fn resolve_upstream_is_stream(client_is_stream: bool, path: &str) -> bool {
     let is_compact_path =
         path == "/v1/responses/compact" || path.starts_with("/v1/responses/compact?");
@@ -1810,6 +1838,29 @@ pub(in super::super) fn proxy_validated_request(
                 );
             }
         }
+    }
+
+    if let Some((status_code, transport_message)) = classify_exhausted_transport_status(
+        attempted_account_ids.len(),
+        skipped_cooldown,
+        skipped_inflight,
+        last_attempt_error.as_deref(),
+    ) {
+        context.log_final_result(
+            None,
+            last_attempt_url.as_deref().or(Some(base)),
+            status_code,
+            RequestLogUsage::default(),
+            Some(transport_message.as_str()),
+            started_at.elapsed().as_millis(),
+            (!attempted_account_ids.is_empty()).then_some(attempted_account_ids.as_slice()),
+        );
+        return respond_terminal(
+            request,
+            status_code,
+            transport_message,
+            Some(trace_id.as_str()),
+        );
     }
 
     context.log_final_result(

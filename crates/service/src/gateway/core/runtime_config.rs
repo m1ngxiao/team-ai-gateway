@@ -43,6 +43,8 @@ static UPSTREAM_CONNECT_TIMEOUT_SECS: AtomicU64 =
     AtomicU64::new(DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS);
 static UPSTREAM_TOTAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_UPSTREAM_TOTAL_TIMEOUT_MS);
 static UPSTREAM_STREAM_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_UPSTREAM_STREAM_TIMEOUT_MS);
+static UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS: AtomicU64 =
+    AtomicU64::new(DEFAULT_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS);
 static SSE_KEEPALIVE_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_SSE_KEEPALIVE_ENABLED);
 static SSE_KEEPALIVE_INTERVAL_MS: AtomicU64 = AtomicU64::new(DEFAULT_SSE_KEEPALIVE_INTERVAL_MS);
 static ACCOUNT_MAX_INFLIGHT: AtomicUsize = AtomicUsize::new(DEFAULT_ACCOUNT_MAX_INFLIGHT);
@@ -82,6 +84,7 @@ pub(crate) const DEFAULT_GATEWAY_DEBUG: bool = false;
 const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_UPSTREAM_TOTAL_TIMEOUT_MS: u64 = 0;
 const DEFAULT_UPSTREAM_STREAM_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS: u64 = 0;
 const DEFAULT_SSE_KEEPALIVE_ENABLED: bool = true;
 const DEFAULT_SSE_KEEPALIVE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_ACCOUNT_MAX_INFLIGHT: usize = 0;
@@ -116,6 +119,8 @@ const ENV_FRONT_PROXY_ZSTD_MAX_BODY_BYTES: &str = "CODEXMANAGER_FRONT_PROXY_ZSTD
 const ENV_UPSTREAM_CONNECT_TIMEOUT_SECS: &str = "CODEXMANAGER_UPSTREAM_CONNECT_TIMEOUT_SECS";
 const ENV_UPSTREAM_TOTAL_TIMEOUT_MS: &str = "CODEXMANAGER_UPSTREAM_TOTAL_TIMEOUT_MS";
 const ENV_UPSTREAM_STREAM_TIMEOUT_MS: &str = "CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS";
+const ENV_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS: &str =
+    "CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS";
 const ENV_SSE_KEEPALIVE_ENABLED: &str = "CODEXMANAGER_SSE_KEEPALIVE_ENABLED";
 const ENV_SSE_KEEPALIVE_INTERVAL_MS: &str = "CODEXMANAGER_SSE_KEEPALIVE_INTERVAL_MS";
 const ENV_ACCOUNT_MAX_INFLIGHT: &str = "CODEXMANAGER_ACCOUNT_MAX_INFLIGHT";
@@ -956,6 +961,16 @@ pub(crate) fn upstream_total_timeout() -> Option<Duration> {
 pub(crate) fn upstream_stream_timeout() -> Option<Duration> {
     ensure_runtime_config_loaded();
     let timeout_ms = UPSTREAM_STREAM_TIMEOUT_MS.load(Ordering::Relaxed);
+    if timeout_ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(timeout_ms))
+    }
+}
+
+pub(crate) fn upstream_response_headers_timeout() -> Option<Duration> {
+    ensure_runtime_config_loaded();
+    let timeout_ms = UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS.load(Ordering::Relaxed);
     if timeout_ms == 0 {
         None
     } else {
@@ -1840,6 +1855,13 @@ pub(super) fn reload_from_env() {
         env_u64_or(
             ENV_UPSTREAM_STREAM_TIMEOUT_MS,
             DEFAULT_UPSTREAM_STREAM_TIMEOUT_MS,
+        ),
+        Ordering::Relaxed,
+    );
+    UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS.store(
+        env_u64_or(
+            ENV_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS,
+            DEFAULT_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS,
         ),
         Ordering::Relaxed,
     );

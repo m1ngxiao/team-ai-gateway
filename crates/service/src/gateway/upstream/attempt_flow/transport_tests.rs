@@ -646,12 +646,20 @@ fn transport_wraps_non_compact_responses_streams_into_stream_variant() {
 
 #[test]
 fn transport_wraps_adapted_chat_only_when_upstream_is_responses_stream() {
+    let adapted_client_paths = [
+        "/v1/chat/completions",
+        "/v1/chat/completions?stream=false",
+        "/v1/messages",
+        "/v1/messages?beta=true",
+        "/v1/v1/messages",
+        "/v1/models/test:generateContent",
+    ];
     for target in [
         "https://chatgpt.com/backend-api/codex/responses",
         "https://api.openai.com/v1/responses?synthetic=true",
         "http://127.0.0.1:12345/custom/responses/",
     ] {
-        for client_path in ["/v1/chat/completions", "/v1/chat/completions?stream=false"] {
+        for client_path in adapted_client_paths {
             assert!(should_wrap_upstream_as_stream_response(
                 client_path,
                 target,
@@ -666,22 +674,18 @@ fn transport_wraps_adapted_chat_only_when_upstream_is_responses_stream() {
     }
     for target in [
         "https://api.openai.com/v1/chat/completions",
+        "https://api.anthropic.com/v1/messages",
         "https://chatgpt.com/backend-api/codex/responses/compact",
         "https://invalid.example/v1/other?path=/responses",
         "not-a-url",
     ] {
-        assert!(!should_wrap_upstream_as_stream_response(
-            "/v1/chat/completions",
-            target,
-            true,
-        ));
-    }
-    for original_path in ["/v1/messages", "/v1/models/test:generateContent"] {
-        assert!(!should_wrap_upstream_as_stream_response(
-            original_path,
-            "https://chatgpt.com/backend-api/codex/responses",
-            true,
-        ));
+        for client_path in adapted_client_paths {
+            assert!(!should_wrap_upstream_as_stream_response(
+                client_path,
+                target,
+                true,
+            ));
+        }
     }
 }
 
@@ -734,6 +738,34 @@ fn adapted_chat_stream_transport_retains_bounded_html_error_preview() {
     let elapsed = started.elapsed();
     let _ = release.send(());
     handle.join().expect("join adapted chat mock upstream");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "error preview waited {elapsed:?}"
+    );
+    assert_eq!(body.as_ref(), expected.as_slice());
+}
+
+#[test]
+fn adapted_messages_stream_transport_retains_bounded_html_error_preview() {
+    let expected = b"<html><title>Just a moment...</title></html>".to_vec();
+    let (url, release, handle) = spawn_raw_http_response(
+        "403 Forbidden",
+        vec![
+            ("Content-Type", "text/html"),
+            ("cf-ray", "synthetic-messages-ray"),
+        ],
+        expected.clone(),
+        true,
+    );
+    let started = Instant::now();
+    let response = send_mock_stream_request_for_path(&url, "/v1/messages");
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let body = response
+        .read_all_bytes()
+        .expect("read adapted messages error preview");
+    let elapsed = started.elapsed();
+    let _ = release.send(());
+    handle.join().expect("join adapted messages mock upstream");
     assert!(
         elapsed < Duration::from_secs(1),
         "error preview waited {elapsed:?}"
@@ -890,11 +922,13 @@ fn generation_budget_caps_async_physical_posts_across_worker_threads() {
 }
 
 #[test]
-fn generation_budget_counts_failed_async_sends_conservatively() {
+fn generation_budget_refunds_unconnected_async_sends() {
     use super::super::super::generation_budget;
+    use std::io::{Read, Write};
+
     let scope = generation_budget::enter(
         true,
-        "transport_failed_generation_sends",
+        "transport_unconnected_generation_sends",
         "model",
         "trace",
         None,
@@ -907,8 +941,8 @@ fn generation_budget_counts_failed_async_sends_conservatively() {
         .connect_timeout(Duration::from_millis(200))
         .build()
         .unwrap();
-    for expected_count in 1..=2 {
-        assert!(send_async_stream_request(
+    for _ in 0..2 {
+        let err = send_async_stream_request(
             &client,
             &reqwest::Method::POST,
             &url,
@@ -918,9 +952,88 @@ fn generation_budget_counts_failed_async_sends_conservatively() {
             &Bytes::new(),
             true,
         )
-        .is_err());
+        .unwrap_err();
+        assert!(err.is_connect(), "expected connect error, got: {err}");
+        assert_eq!(scope.sent_count(), 0);
+    }
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = proxy_listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway
+Content-Length: 0
+
+");
+        }
+    });
+    let proxy_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let err = send_async_stream_request(
+        &proxy_client,
+        &reqwest::Method::POST,
+        "https://chatgpt.com/backend-api/codex/responses",
+        "/v1/responses",
+        None,
+        &[],
+        &Bytes::new(),
+        true,
+    )
+    .unwrap_err();
+    let _ = proxy_thread.join();
+    assert!(err.is_connect(), "expected proxy connect error, got: {err}");
+    assert_eq!(scope.sent_count(), 0);
+}
+
+#[test]
+fn generation_budget_counts_post_connect_failed_async_sends_conservatively() {
+    use super::super::super::generation_budget;
+    use std::io::Read;
+
+    let scope = generation_budget::enter(
+        true,
+        "transport_post_connect_failed_generation_sends",
+        "model",
+        "trace",
+        None,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                drop(stream);
+            }
+        }
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    for expected_count in 1..=2 {
+        let err = send_async_stream_request(
+            &client,
+            &reqwest::Method::POST,
+            &url,
+            "/v1/responses",
+            None,
+            &[],
+            &Bytes::from_static(b"{}"),
+            true,
+        )
+        .unwrap_err();
+        assert!(!err.is_connect(), "post-connect EOF must not be is_connect: {err}");
         assert_eq!(scope.sent_count(), expected_count);
     }
+    let _ = server.join();
 }
 
 #[test]
@@ -1024,6 +1137,70 @@ fn stream_transport_reports_response_headers_timeout() {
         started_at.elapsed()
     );
     handle.join().expect("join delayed-header mock upstream");
+}
+
+#[test]
+fn adapted_messages_stream_outlives_response_headers_timeout() {
+    let _env_lock = crate::test_env_guard();
+    let _reload_guard = RuntimeConfigReloadGuard;
+    let _headers_timeout_guard =
+        EnvGuard::set("CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS", "80");
+    let _stream_timeout_guard = EnvGuard::set("CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS", "5000");
+    crate::gateway::reload_runtime_config_from_env();
+
+    let chunks = vec![
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n".to_vec(),
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"b\"}\n\n".to_vec(),
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"c\"}\n\n".to_vec(),
+        b"data: {\"type\":\"response.completed\"}\n\n".to_vec(),
+    ];
+    let expected = chunks.concat();
+    let (url, handle) = spawn_active_streaming_http_response(chunks, Duration::from_millis(70));
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+        .expect("build reqwest client");
+    let response = send_async_stream_request(
+        &client,
+        &reqwest::Method::GET,
+        url.as_str(),
+        "/v1/messages",
+        Some(Instant::now() + Duration::from_secs(5)),
+        &[],
+        &Bytes::new(),
+        true,
+    )
+    .expect("receive response headers within 80ms");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = response
+        .read_all_bytes()
+        .expect("active /v1/messages SSE stream must outlive response headers timeout");
+    assert_eq!(body.as_ref(), expected.as_slice());
+    handle.join().expect("join active /v1/messages mock upstream");
+
+    let (delayed_url, delayed_handle) =
+        spawn_delayed_http_response_headers(Duration::from_millis(200));
+    let delayed_result = send_async_stream_request(
+        &client,
+        &reqwest::Method::GET,
+        delayed_url.as_str(),
+        "/v1/messages",
+        Some(Instant::now() + Duration::from_secs(5)),
+        &[],
+        &Bytes::new(),
+        true,
+    );
+    assert!(
+        matches!(
+            delayed_result,
+            Err(super::AsyncStreamRequestError::ResponseHeadersTimeout(timeout))
+                if timeout == Duration::from_millis(80)
+        ),
+        "delayed /v1/messages headers must report ResponseHeadersTimeout(80ms), got {delayed_result:?}"
+    );
+    delayed_handle
+        .join()
+        .expect("join delayed /v1/messages mock upstream");
 }
 
 #[test]

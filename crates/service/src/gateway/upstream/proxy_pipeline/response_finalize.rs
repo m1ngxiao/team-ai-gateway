@@ -116,6 +116,22 @@ fn is_client_disconnect_error(message: &str) -> bool {
         || normalized.contains("os error 104")
 }
 
+fn classify_stream_terminal_error_status(stream_terminal_error: Option<&str>) -> Option<u16> {
+    let raw = stream_terminal_error.map(str::trim).filter(|s| !s.is_empty())?;
+    let normalized = raw.to_ascii_lowercase();
+    if normalized.contains("type=invalid_request")
+        || normalized.contains("cyber_policy")
+        || normalized.contains("content_policy")
+        || normalized.contains("usage_policy")
+        || normalized.contains("safety_system")
+        || normalized.contains("invalid_prompt")
+    {
+        Some(400)
+    } else {
+        Some(502)
+    }
+}
+
 fn should_mark_stream_network_failure(
     upstream_stream_failed: bool,
     stream_terminal_error: Option<&str>,
@@ -123,6 +139,12 @@ fn should_mark_stream_network_failure(
     semantic_health: Option<super::super::semantic_health::SemanticHealth>,
 ) -> bool {
     if !upstream_stream_failed || semantic_health.is_some_and(|health| health.overloaded) {
+        return false;
+    }
+    // Upstream client/policy rejections (e.g. cyber_policy / invalid_request)
+    // reflect request content rather than account network health and must not
+    // cool down the shared Pro account.
+    if classify_stream_terminal_error_status(stream_terminal_error) == Some(400) {
         return false;
     }
     // A failed downstream write stops the reader before the terminal event. That
@@ -150,6 +172,7 @@ fn derive_final_error(
         .or(bridge_error_message)
 }
 
+#[cfg(test)]
 fn derive_status_for_log(
     status_code: u16,
     delivered_status_code: Option<u16>,
@@ -158,6 +181,31 @@ fn derive_status_for_log(
     upstream_stream_failed: bool,
     client_delivery_failed: bool,
 ) -> u16 {
+    derive_status_for_log_with_terminal_error(
+        status_code,
+        delivered_status_code,
+        bridge_ok,
+        gateway_failover,
+        upstream_stream_failed,
+        client_delivery_failed,
+        None,
+    )
+}
+
+fn derive_status_for_log_with_terminal_error(
+    status_code: u16,
+    delivered_status_code: Option<u16>,
+    bridge_ok: bool,
+    gateway_failover: bool,
+    upstream_stream_failed: bool,
+    client_delivery_failed: bool,
+    stream_terminal_error: Option<&str>,
+) -> u16 {
+    if delivered_status_code.is_none() && status_code < 400 {
+        if let Some(term_status) = classify_stream_terminal_error_status(stream_terminal_error) {
+            return term_status;
+        }
+    }
     if client_delivery_failed {
         499
     } else if let Some(delivered_status_code) = delivered_status_code {
@@ -400,13 +448,14 @@ pub(super) fn finalize_upstream_response(
         .delivery_error
         .as_deref()
         .is_some_and(is_client_disconnect_error);
-    let status_for_log = derive_status_for_log(
+    let status_for_log = derive_status_for_log_with_terminal_error(
         status_code,
         bridge.delivered_status_code,
         bridge_ok,
         gateway_failover,
         upstream_stream_failed,
         client_delivery_failed,
+        bridge.stream_terminal_error.as_deref(),
     );
     let status_for_binding = binding_status(
         status_for_log,

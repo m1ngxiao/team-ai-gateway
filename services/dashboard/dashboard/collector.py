@@ -20,7 +20,9 @@ from pathlib import Path
 from .models import Snapshot
 from .account_details import credits_details, email_from_label, positive_int, timestamp
 from .catalog import CATALOG_COLUMNS, collect_catalog, key_metadata, public_text
-from .error_catalog import ERROR_LAYERS, SEVERITY_RANK, classify_failure, safe_failure_message
+from .error_catalog import (
+    ERROR_LAYERS, SEVERITY_RANK, _is_transport_or_timeout_exhaustion, classify_failure, safe_failure_message,
+)
 
 LOG = logging.getLogger("collector")
 TZ = timezone(timedelta(hours=8))
@@ -82,6 +84,10 @@ def request_error_category(status_code, error):
     """Reduce a failed request to a safe, useful operational category."""
     code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
     text = str(error or "").casefold()
+    if any(marker in text for marker in (
+        "cyber_policy", "cybersecurity", "content_policy", "usage policy", "safety_system",
+    )):
+        return "upstream_error"
     if code in {401, 403} or any(marker in text for marker in (
         "missing api key", "invalid api key", "unauthorized", "forbidden",
         "缺少 api key", "鉴权失败", "认证失败", "配置错误：未配置",
@@ -91,6 +97,11 @@ def request_error_category(status_code, error):
         "no available account", "no_available_account", "无可用账号",
         "account pool exhausted", "no healthy account",
     )):
+        transport_kind = _is_transport_or_timeout_exhaustion(text)
+        if transport_kind == "timeout":
+            return "timeout"
+        if transport_kind == "network":
+            return "network_error"
         return "no_available_account"
     if code == 429 or any(marker in text for marker in (
         "rate limit", "rate_limited", "too many requests", "account temporarily unavailable",

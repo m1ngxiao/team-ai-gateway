@@ -546,7 +546,8 @@ pub(crate) use runtime_config::{front_proxy_max_body_bytes, front_proxy_zstd_max
 use runtime_config::{
     prepare_upstream_client_for_aggregate_api_candidate, request_gate_wait_timeout,
     trace_body_preview_max_bytes, upstream_client_for_aggregate_api_candidate,
-    upstream_stream_timeout, upstream_total_timeout, DEFAULT_GATEWAY_DEBUG,
+    upstream_response_headers_timeout, upstream_stream_timeout, upstream_total_timeout,
+    DEFAULT_GATEWAY_DEBUG,
 };
 pub(crate) use runtime_config::{
     set_thread_aware_account_distribution_enabled, thread_aware_account_distribution_enabled,

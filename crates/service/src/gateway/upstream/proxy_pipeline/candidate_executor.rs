@@ -185,6 +185,17 @@ fn should_force_strip_after_anthropic_challenge(
         && is_challenge_failover_error(attempt_trace.last_attempt_error.as_deref())
 }
 
+fn is_connect_or_headers_timeout_failover_error(error: Option<&str>) -> bool {
+    error.is_some_and(|raw| {
+        let normalized = raw.to_ascii_lowercase();
+        normalized.contains("error sending request")
+            || normalized.contains("tcp connect error")
+            || normalized.contains("connection refused")
+            || normalized.contains("connect error")
+            || normalized.contains("upstream response headers timed out")
+    })
+}
+
 fn should_retry_same_account_after_failover(retry_count: u8) -> bool {
     retry_count == 0
 }
@@ -914,6 +925,10 @@ pub(in super::super) fn execute_candidate_sequence(
         // account instead of repeatedly hammering the current one.
         if matches!(decision, CandidateUpstreamDecision::Failover)
             && !overload_budget.used()
+            && !(has_more_candidates
+                && is_connect_or_headers_timeout_failover_error(
+                    attempt_trace.last_attempt_error.as_deref(),
+                ))
             && should_retry_same_account_after_failover(same_account_retry_count)
             && generation_scope.can_send()
         {

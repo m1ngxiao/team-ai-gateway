@@ -118,3 +118,33 @@ fn send_timeout_stream_caps_by_configured_stream_timeout() {
     assert!(timeout > Duration::from_secs(100));
     assert!(timeout <= Duration::from_secs(120));
 }
+
+#[test]
+fn response_headers_timeout_stream_respects_response_headers_timeout_cap() {
+    let _guard = crate::test_env_guard();
+    let previous_stream = std::env::var_os("CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS");
+    let previous_headers = std::env::var_os("CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS");
+    std::env::set_var("CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS", "600000");
+    std::env::set_var("CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS", "45000");
+    crate::gateway::runtime_config::reload_from_env();
+
+    let deadline = Some(Instant::now() + Duration::from_secs(600));
+    let headers_timeout =
+        response_headers_timeout(deadline, true).expect("capped response headers timeout");
+    let full_timeout = send_timeout(deadline, true).expect("uncapped full stream timeout");
+
+    if let Some(value) = previous_stream {
+        std::env::set_var("CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS", value);
+    } else {
+        std::env::remove_var("CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS");
+    }
+    if let Some(value) = previous_headers {
+        std::env::set_var("CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS", value);
+    } else {
+        std::env::remove_var("CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS");
+    }
+    crate::gateway::runtime_config::reload_from_env();
+
+    assert_eq!(headers_timeout, Duration::from_secs(45));
+    assert!(full_timeout > Duration::from_secs(500));
+}

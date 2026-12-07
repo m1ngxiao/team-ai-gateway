@@ -295,9 +295,15 @@ fn is_gemini_codex_compat(protocol_type: &str, request_path: &str, target_url: &
         && super::super::config::is_chatgpt_backend_base(target_url)
 }
 
+fn is_responses_upstream_target(target_url: &str) -> bool {
+    reqwest::Url::parse(target_url)
+        .ok()
+        .is_some_and(|url| url.path().trim_end_matches('/').ends_with("/responses"))
+}
+
 fn is_anthropic_codex_compat(protocol_type: &str, request_path: &str, target_url: &str) -> bool {
     protocol_type == crate::apikey_profile::PROTOCOL_ANTHROPIC_NATIVE
-        && request_path.starts_with("/v1/responses")
+        && (request_path.starts_with("/v1/responses") || is_responses_upstream_target(target_url))
         && super::super::config::is_chatgpt_backend_base(target_url)
 }
 
@@ -510,13 +516,13 @@ fn should_wrap_upstream_as_stream_response(
     if request_path.starts_with("/v1/responses") {
         return true;
     }
-    // Chat Completions may already have been adapted to Responses while the
-    // request context still contains the original client path. Select the
-    // cancellable stream transport for that actual upstream SSE response too.
-    request_path.split('?').next() == Some("/v1/chat/completions")
-        && reqwest::Url::parse(target_url)
-            .ok()
-            .is_some_and(|url| url.path().trim_end_matches('/').ends_with("/responses"))
+    // Adapted protocols (Chat Completions, Anthropic `/v1/messages`, Gemini
+    // `generateContent`, `/v1/v1/...`) keep the original client path in
+    // `request_ctx.request_path` while targeting an upstream `/responses`
+    // SSE stream. Select the async cancellable stream transport for all of
+    // them so response-headers timeout applies only to headers and active
+    // SSE streams are not truncated.
+    is_responses_upstream_target(target_url)
 }
 
 const STREAM_ERROR_PREVIEW_MAX_BYTES: usize = 64 * 1024;
@@ -643,6 +649,12 @@ pub(in crate::gateway) enum AsyncStreamRequestError {
     BudgetExhausted(super::super::generation_budget::BudgetError),
 }
 
+impl AsyncStreamRequestError {
+    pub(in crate::gateway) fn is_connect(&self) -> bool {
+        matches!(self, Self::Request(err) if err.is_connect())
+    }
+}
+
 impl std::fmt::Display for AsyncStreamRequestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -677,7 +689,7 @@ async fn send_request_for_response_headers(
             .before_send()
             .map_err(AsyncStreamRequestError::BudgetExhausted)?;
     }
-    match timeout {
+    let result = match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, builder.send()).await {
             Ok(result) => result.map_err(AsyncStreamRequestError::Request),
             Err(_) => Err(AsyncStreamRequestError::ResponseHeadersTimeout(timeout)),
@@ -686,7 +698,15 @@ async fn send_request_for_response_headers(
             .send()
             .await
             .map_err(AsyncStreamRequestError::Request),
+    };
+    if let Err(AsyncStreamRequestError::Request(ref err)) = result {
+        if err.is_connect() {
+            if let Some(budget) = generation_budget {
+                budget.refund_unconnected_send();
+            }
+        }
     }
+    result
 }
 
 pub(in crate::gateway) fn send_async_stream_request(
@@ -704,15 +724,17 @@ pub(in crate::gateway) fn send_async_stream_request(
         .flatten();
     let client = client.clone();
     let method = method.clone();
-    let adapted_chat_stream = request_path.split('?').next() == Some("/v1/chat/completions")
+    let adapted_responses_stream = !request_path.starts_with("/v1/responses")
         && should_wrap_upstream_as_stream_response(request_path, target_url, is_stream);
+    let adapted_chat_stream = request_path.split('?').next() == Some("/v1/chat/completions")
+        && adapted_responses_stream;
     // Blocking Chat transport previously applied the original deadline to the
     // whole response. Preserve that bound when adapting it to async streaming.
     let chat_body_deadline = adapted_chat_stream.then_some(request_deadline).flatten();
     // The HTML error preview must follow the adapted upstream protocol as well;
-    // otherwise a Chat request sent to Responses could wait for a persistent
+    // otherwise an adapted request sent to Responses could wait for a persistent
     // non-SSE error body instead of using the existing bounded preview.
-    let request_path = if adapted_chat_stream {
+    let request_path = if adapted_responses_stream {
         "/v1/responses".to_string()
     } else {
         request_path.to_string()
@@ -720,7 +742,8 @@ pub(in crate::gateway) fn send_async_stream_request(
     let target_url = target_url.to_string();
     let request_headers = request_headers.to_vec();
     let request_body = request_body.clone();
-    let send_timeout = super::super::support::deadline::send_timeout(request_deadline, is_stream);
+    let send_timeout =
+        super::super::support::deadline::response_headers_timeout(request_deadline, is_stream);
     let (meta_tx, meta_rx) = mpsc::sync_channel::<
         Result<(reqwest::StatusCode, reqwest::header::HeaderMap), AsyncStreamRequestError>,
     >(1);
@@ -1289,6 +1312,16 @@ fn send_upstream_request_with_compression_override(
         ) {
             Ok(resp) => Ok(GatewayUpstreamResponse::Stream(resp)),
             Err(first_err) => {
+                if first_err.is_connect() {
+                    log::warn!(
+                        "event=gateway_transport_skip_fresh_retry_on_connect_error path={} account_id={} target_url={} first_err={}",
+                        request_ctx.request_path,
+                        account.id,
+                        target_url,
+                        first_err
+                    );
+                    return Err(first_err.to_string());
+                }
                 if generation_budget
                     .as_ref()
                     .is_some_and(|budget| !budget.can_send())
@@ -1381,11 +1414,19 @@ fn send_upstream_request_with_compression_override(
             }
         }
     } else {
-        let send_request = |builder: reqwest::blocking::RequestBuilder| {
+        let send_request = |builder: reqwest::blocking::RequestBuilder| -> Result<reqwest::blocking::Response, (String, bool)> {
             if let Some(budget) = generation_budget.as_ref() {
-                budget.before_send().map_err(|err| err.to_string())?;
+                budget.before_send().map_err(|err| (err.to_string(), false))?;
             }
-            builder.send().map_err(|err| err.to_string())
+            builder.send().map_err(|err| {
+                let is_connect = err.is_connect();
+                if is_connect {
+                    if let Some(budget) = generation_budget.as_ref() {
+                        budget.refund_unconnected_send();
+                    }
+                }
+                (err.to_string(), is_connect)
+            })
         };
         match send_request(build_request(
             client,
@@ -1393,7 +1434,17 @@ fn send_upstream_request_with_compression_override(
             &body_for_request,
         )) {
             Ok(resp) => Ok(resp.into()),
-            Err(first_err) => {
+            Err((first_err, first_is_connect)) => {
+                if first_is_connect {
+                    log::warn!(
+                        "event=gateway_transport_skip_fresh_retry_on_connect_error path={} account_id={} target_url={} first_err={}",
+                        request_ctx.request_path,
+                        account.id,
+                        target_url,
+                        first_err
+                    );
+                    return Err(first_err);
+                }
                 if generation_budget
                     .as_ref()
                     .is_some_and(|budget| !budget.can_send())
@@ -1433,7 +1484,7 @@ fn send_upstream_request_with_compression_override(
                             );
                             Ok(resp.into())
                         }
-                        Err(second_err) => {
+                        Err((second_err, _)) => {
                             log::warn!(
                                 "event=gateway_transport_retry_without_compression_failed path={} account_id={} target_url={} first_err={} retry_err={}",
                                 request_ctx.request_path,
@@ -1442,7 +1493,7 @@ fn send_upstream_request_with_compression_override(
                                 first_err,
                                 second_err
                             );
-                            Err(second_err.to_string())
+                            Err(second_err)
                         }
                     }
                 } else {
@@ -1460,7 +1511,7 @@ fn send_upstream_request_with_compression_override(
                             );
                             Ok(resp.into())
                         }
-                        Err(second_err) => {
+                        Err((second_err, _)) => {
                             log::warn!(
                                 "event=gateway_transport_retry_with_fresh_client_failed path={} account_id={} target_url={} first_err={} retry_err={}",
                                 request_ctx.request_path,
@@ -1469,7 +1520,7 @@ fn send_upstream_request_with_compression_override(
                                 first_err,
                                 second_err
                             );
-                            Err(second_err.to_string())
+                            Err(second_err)
                         }
                     }
                 }

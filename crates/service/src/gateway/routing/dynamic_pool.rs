@@ -751,6 +751,22 @@ pub(crate) fn reserve_retry(pool: &str, model: &str) -> Option<RetryReservation>
     runtime().reserve_retry(pool, model)
 }
 
+/// Refunds a committed retry token when transport failed during TCP/proxy
+/// connection setup (`is_connect()`) before any HTTP request bytes could
+/// reach the upstream generation server.
+pub(crate) fn refund_unconnected_retry(pool: &str, model: &str) {
+    let runtime = runtime();
+    let now = runtime.clock.millis();
+    let mut state = crate::lock_utils::lock_recover(&runtime.state, "dynamic_pool");
+    if let Some(bucket) = state.pools.get_mut(&PoolKey::new(pool, model)) {
+        bucket.last_used = now;
+        bucket.retry_units = bucket
+            .retry_units
+            .saturating_add(RETRY_COST)
+            .min(BUCKET_CAPACITY);
+    }
+}
+
 /// Advisory only: the transport must still reserve atomically before sending.
 pub(crate) fn retry_available(pool: &str, model: &str) -> bool {
     let runtime = runtime();

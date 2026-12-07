@@ -348,5 +348,57 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(FakeGateway.instances[-1].models['gpt-missing-price']['price']['priceStatus'], 'official')
 
 
+    def test_model_catalog_accepts_fresh_shared_cache_and_waits_for_swr_refresh(self):
+        import hashlib, datetime, threading
+        cache_dir = self.root / 'official'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        token_file = self.root / 'rpc.token'
+        token_file.write_text('tok')
+        probe_file = self.root / 'probe.json'
+        probe_file.write_text(json.dumps({'id': 'probe-key', 'key': 'secret'}))
+        gw_cfg = {
+            'gateway_url': 'http://127.0.0.1:48760',
+            'rpc_token_file': str(token_file),
+            'probe_key_file': str(probe_file),
+            'official_cache_dir': str(cache_dir),
+        }
+        gw = sync.Gateway(gw_cfg)
+        probe_file_cache = cache_dir / (hashlib.sha256(b'probe-key').hexdigest() + '.json')
+        other_file_cache = cache_dir / (hashlib.sha256(b'other-key').hexdigest() + '.json')
+        old_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat()
+        fresh_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        # Case 1: probe key cache stale, shared key cache fresh -> accepted immediately on 1 fetch
+        probe_file_cache.write_text(json.dumps({'client_version': '0.172.0', 'fetched_at': old_ts}))
+        other_file_cache.write_text(json.dumps({'client_version': '0.172.0', 'fetched_at': fresh_ts}))
+        payload = json.dumps({'models': [row('gpt-canary')]}).encode()
+        with patch.object(sync, 'fetch', return_value=(payload, 'application/json')) as mocked:
+            result = gw.model_catalog('probe-key', 'secret', '0.172.0', swr_wait_seconds=1.0, swr_poll_interval=0.05)
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(result['models'][0]['slug'], 'gpt-canary')
+
+        # Case 2: all caches stale -> first GET triggers SWR, background thread writes fresh cache -> re-fetches once
+        other_file_cache.unlink()
+        refreshed = json.dumps({'models': [row('gpt-canary'), row('gpt-future-sol')]}).encode()
+        calls = {'n': 0}
+        def fake_fetch(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                def bg_refresh():
+                    import time
+                    time.sleep(0.08)
+                    probe_file_cache.write_text(json.dumps({
+                        'client_version': '0.172.0',
+                        'fetched_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    }))
+                threading.Thread(target=bg_refresh, daemon=True).start()
+                return (payload, 'application/json')
+            return (refreshed, 'application/json')
+        with patch.object(sync, 'fetch', side_effect=fake_fetch):
+            result = gw.model_catalog('probe-key', 'secret', '0.172.0', swr_wait_seconds=2.0, swr_poll_interval=0.03)
+        self.assertEqual(calls['n'], 2)
+        self.assertEqual(len(result['models']), 2)
+
+
 if __name__ == '__main__':
     unittest.main()

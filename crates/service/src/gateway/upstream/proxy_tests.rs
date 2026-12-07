@@ -278,6 +278,49 @@ fn exhausted_gateway_error_marks_cooldown_only_skip_kind() {
 }
 
 #[test]
+fn classify_exhausted_transport_status_distinguishes_network_and_timeout_from_pool_exhaustion() {
+    assert_eq!(
+        super::classify_exhausted_transport_status(
+            3,
+            0,
+            0,
+            Some("error sending request for url (https://chatgpt.com/backend-api/codex/responses)")
+        ),
+        Some((
+            502,
+            "upstream error: error sending request for url (https://chatgpt.com/backend-api/codex/responses)".to_string()
+        ))
+    );
+    assert_eq!(
+        super::classify_exhausted_transport_status(
+            1,
+            0,
+            0,
+            Some("upstream response headers timed out after 45000 ms")
+        ),
+        Some((504, "upstream response headers timed out after 45000 ms".to_string()))
+    );
+    assert_eq!(
+        super::classify_exhausted_transport_status(
+            1,
+            0,
+            1,
+            Some("error sending request for url (https://chatgpt.com/backend-api/codex/responses)")
+        ),
+        None
+    );
+    assert_eq!(
+        super::classify_exhausted_transport_status(
+            1,
+            0,
+            0,
+            Some("generation retry budget exhausted: shared pool limit")
+        ),
+        None
+    );
+}
+
+#[test]
 fn resolve_upstream_is_stream_keeps_non_compact_responses_on_sse_upstream() {
     assert!(resolve_upstream_is_stream(false, "/v1/responses"));
     assert!(resolve_upstream_is_stream(

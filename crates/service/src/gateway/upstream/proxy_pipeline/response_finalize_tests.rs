@@ -238,3 +238,18 @@ fn successful_stream_or_non_stream_delivery_does_not_penalize_account() {
     // A non-streaming response never enters the stream-network penalty path.
     assert!(!should_mark_stream_network_failure(false, None, true, None));
 }
+
+#[test]
+fn cyber_policy_stream_error_logs_400_and_does_not_penalize_account() {
+    let err = Some("code=cyber_policy type=invalid_request This content was flagged for possible cybersecurity risk.");
+    assert_eq!(
+        super::derive_status_for_log_with_terminal_error(200, None, false, false, true, true, err),
+        400
+    );
+    assert_eq!(
+        super::derive_status_for_log_with_terminal_error(200, None, false, false, true, false, err),
+        400
+    );
+    assert!(!should_mark_stream_network_failure(true, err, true, None));
+    assert!(!should_mark_stream_network_failure(true, err, false, None));
+}
