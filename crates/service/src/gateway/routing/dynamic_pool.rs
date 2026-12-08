@@ -3,7 +3,7 @@
 //! Lock ordering is pool state -> global account inflight. No I/O or sleeping
 //! occurs under either lock. Every reservation owns the existing metrics guard,
 //! so old and new routing paths (and every API key) observe the same load.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,11 +14,9 @@ const ENV_ENABLED: &str = "CODEXMANAGER_DYNAMIC_OVERLOAD_ENABLED";
 const ENV_RECOVERY_LIMIT: &str = "CODEXMANAGER_DYNAMIC_RECOVERY_LIMIT";
 const DEFAULT_RECOVERY_LIMIT: usize = 8;
 const MAX_RECOVERY_LIMIT: usize = 64;
+const MODEL_OVERLOAD_BASE_MS: u64 = 3_000;
 const RECOVERY_MS: u64 = 30_000;
 const RECOVERY_SUCCESSES: u32 = 3;
-const ACCOUNT_OVERLOAD_WINDOW_MS: u64 = 600_000;
-const ACCOUNT_OVERLOAD_COOLDOWN_LADDER_MS: [u64; 3] = [180_000, 300_000, 600_000];
-const ACCOUNT_OVERLOAD_RECOVERY_SUCCESSES: u32 = 3;
 const RESET_BACKOFF_MS: u64 = 300_000;
 const BUCKET_CAPACITY: u8 = 15; // Fifths of a generation POST; capacity = 3.
 const RETRY_COST: u8 = 5;
@@ -152,19 +150,8 @@ impl PoolState {
     }
 }
 #[derive(Default)]
-struct AccountOverloadState {
-    recent_overloads: VecDeque<(u64, String)>,
-    quarantine_until: u64,
-    quarantine_level: u32,
-    probe_owner: Option<u64>,
-    stable_successes: u32,
-    last_used: u64,
-}
-
-#[derive(Default)]
 struct State {
     circuits: HashMap<CircuitKey, Circuit>,
-    account_overloads: HashMap<String, AccountOverloadState>,
     pools: HashMap<PoolKey, PoolState>,
     next_owner: u64,
     last_maintenance: u64,
@@ -180,11 +167,6 @@ impl State {
                 || now.saturating_sub(circuit.last_used) < IDLE_TTL_MS
                 || matches!(circuit.phase, Phase::Open { until } if now < until)
                 || matches!(circuit.phase, Phase::HalfOpen { .. })
-        });
-        self.account_overloads.retain(|_, acct| {
-            acct.probe_owner.is_some()
-                || now < acct.quarantine_until
-                || now.saturating_sub(acct.last_used) < IDLE_TTL_MS
         });
         self.pools.retain(|_, pool| {
             pool.active_permits > 0
@@ -269,7 +251,7 @@ impl DynamicAccountPermit {
                 } else {
                     circuit.backoff_level = circuit.backoff_level.saturating_add(1).min(3);
                     circuit.generation = circuit.generation.saturating_add(1);
-                    let base = 30_000u64 << (circuit.backoff_level - 1);
+                    let base = MODEL_OVERLOAD_BASE_MS << (circuit.backoff_level - 1);
                     let cooldown = jittered_cooldown(base, &self.key, circuit.generation)
                         .max(retry_after_ms);
                     circuit.phase = Phase::Open {
@@ -280,56 +262,6 @@ impl DynamicAccountPermit {
             };
             if generation_matches {
                 should_record_route_overload = true;
-                let acct = state
-                    .account_overloads
-                    .entry(self.key.account.clone())
-                    .or_default();
-                acct.last_used = now;
-                while let Some((ts, _)) = acct.recent_overloads.front() {
-                    if now.saturating_sub(*ts) > ACCOUNT_OVERLOAD_WINDOW_MS {
-                        acct.recent_overloads.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                acct.recent_overloads
-                    .push_back((now, self.key.model.clone()));
-                let total_overloads = acct.recent_overloads.len();
-                let distinct_models = acct
-                    .recent_overloads
-                    .iter()
-                    .map(|(_, model)| model.as_str())
-                    .collect::<HashSet<_>>()
-                    .len();
-                let was_account_probe = acct.probe_owner == Some(self.owner);
-                if was_account_probe {
-                    acct.probe_owner = None;
-                }
-                if distinct_models >= 2 || total_overloads >= 3 || was_account_probe {
-                    acct.stable_successes = 0;
-                    acct.quarantine_level = acct
-                        .quarantine_level
-                        .saturating_add(1)
-                        .min(ACCOUNT_OVERLOAD_COOLDOWN_LADDER_MS.len() as u32);
-                    let base =
-                        ACCOUNT_OVERLOAD_COOLDOWN_LADDER_MS[(acct.quarantine_level - 1) as usize];
-                    let cooldown = jittered_cooldown(base, &self.key, acct.quarantine_level as u64)
-                        .max(retry_after_ms);
-                    acct.quarantine_until = now.saturating_add(cooldown);
-                    log::warn!(
-                        "event=gateway_dynamic_account_quarantined account_id={} model={} level={} cooldown_ms={} recent_overloads={} distinct_models={}",
-                        self.key.account,
-                        self.key.model,
-                        acct.quarantine_level,
-                        cooldown,
-                        total_overloads,
-                        distinct_models
-                    );
-                }
-            } else if let Some(acct) = state.account_overloads.get_mut(&self.key.account) {
-                if acct.probe_owner == Some(self.owner) {
-                    acct.probe_owner = None;
-                }
             }
         }
         if should_record_route_overload {
@@ -346,62 +278,35 @@ impl DynamicAccountPermit {
         self.completed = true;
         let now = self.runtime.clock.millis();
         let mut state = crate::lock_utils::lock_recover(&self.runtime.state, "dynamic_pool");
-        let generation_matches = {
-            let Some(circuit) = state.circuits.get_mut(&self.key) else {
-                return;
-            };
-            circuit.last_used = now;
-            if circuit.generation != self.generation {
-                false
-            } else {
-                match circuit.phase {
-                    Phase::HalfOpen { owner } if owner == self.owner => {
-                        circuit.phase = Phase::Recovering {
-                            since: now,
-                            successes: 0,
-                        };
-                    }
-                    Phase::Recovering { since, successes } => {
-                        circuit.phase = Phase::Recovering {
-                            since,
-                            successes: successes.saturating_add(1),
-                        };
-                    }
-                    Phase::Healthy { since, successes } => {
-                        circuit.phase = Phase::Healthy {
-                            since,
-                            successes: successes.saturating_add(1),
-                        };
-                    }
-                    _ => {}
-                }
-                circuit.promote_stable_recovery(now);
-                true
-            }
+        let Some(circuit) = state.circuits.get_mut(&self.key) else {
+            return;
         };
-        if generation_matches {
-            if let Some(acct) = state.account_overloads.get_mut(&self.key.account) {
-                acct.last_used = now;
-                if acct.probe_owner == Some(self.owner) {
-                    acct.probe_owner = None;
-                    acct.quarantine_until = 0;
-                    acct.recent_overloads.clear();
-                    acct.stable_successes = acct.stable_successes.saturating_add(1);
-                } else if acct.quarantine_level > 0 {
-                    acct.stable_successes = acct.stable_successes.saturating_add(1);
-                }
-                if acct.stable_successes >= ACCOUNT_OVERLOAD_RECOVERY_SUCCESSES {
-                    acct.quarantine_level = 0;
-                    acct.quarantine_until = 0;
-                    acct.stable_successes = 0;
-                    acct.recent_overloads.clear();
-                }
-            }
-        } else if let Some(acct) = state.account_overloads.get_mut(&self.key.account) {
-            if acct.probe_owner == Some(self.owner) {
-                acct.probe_owner = None;
-            }
+        circuit.last_used = now;
+        if circuit.generation != self.generation {
+            return;
         }
+        match circuit.phase {
+            Phase::HalfOpen { owner } if owner == self.owner => {
+                circuit.phase = Phase::Recovering {
+                    since: now,
+                    successes: 0,
+                };
+            }
+            Phase::Recovering { since, successes } => {
+                circuit.phase = Phase::Recovering {
+                    since,
+                    successes: successes.saturating_add(1),
+                };
+            }
+            Phase::Healthy { since, successes } => {
+                circuit.phase = Phase::Healthy {
+                    since,
+                    successes: successes.saturating_add(1),
+                };
+            }
+            _ => {}
+        }
+        circuit.promote_stable_recovery(now);
     }
 }
 impl Drop for DynamicAccountPermit {
@@ -415,15 +320,6 @@ impl Drop for DynamicAccountPermit {
                 && matches!(circuit.phase, Phase::HalfOpen { owner } if owner == self.owner)
             {
                 circuit.phase = Phase::Open { until: now };
-            }
-        }
-        if !self.completed {
-            if let Some(acct) = state.account_overloads.get_mut(&self.key.account) {
-                if acct.probe_owner == Some(self.owner) {
-                    acct.probe_owner = None;
-                    acct.quarantine_until = now;
-                    acct.last_used = now;
-                }
             }
         }
         if let Some(pool) = state.pools.get_mut(&self.pool_key) {
@@ -568,18 +464,6 @@ impl Runtime {
             if exclusions.contains(account.as_str()) || !unique.insert(account.as_str()) {
                 continue;
             }
-            let mut account_probe_priority = 1u8;
-            if let Some(acct_state) = state.account_overloads.get(account.as_str()) {
-                if now < acct_state.quarantine_until || acct_state.probe_owner.is_some() {
-                    continue;
-                }
-                if acct_state.quarantine_level > 0 && acct_state.quarantine_until > 0 {
-                    if !allow_probe {
-                        continue;
-                    }
-                    account_probe_priority = 0;
-                }
-            }
             let key = CircuitKey {
                 account: account.clone(),
                 model: model.to_owned(),
@@ -601,7 +485,7 @@ impl Runtime {
                 Phase::Recovering { .. } if circuit.inflight < recovery_limit() => 1,
                 _ => continue,
             };
-            let probe_priority = account_probe_priority.min(model_probe_priority);
+            let probe_priority = model_probe_priority;
             eligible.push((account.clone(), probe_priority, rank));
         }
         let pool_state = state.pools.get_mut(&pool_key).expect("reserved pool state");
@@ -631,16 +515,6 @@ impl Runtime {
         pool_state.active_permits += 1;
         state.next_owner = state.next_owner.wrapping_add(1);
         let owner = state.next_owner;
-        if let Some(acct_state) = state.account_overloads.get_mut(account.as_str()) {
-            if acct_state.quarantine_level > 0
-                && acct_state.quarantine_until > 0
-                && now >= acct_state.quarantine_until
-                && acct_state.probe_owner.is_none()
-            {
-                acct_state.probe_owner = Some(owner);
-                acct_state.last_used = now;
-            }
-        }
         let key = CircuitKey {
             account,
             model: model.to_owned(),
@@ -703,24 +577,13 @@ fn jittered_cooldown(base: u64, key: &CircuitKey, generation: u64) -> u64 {
 }
 
 impl Runtime {
-    fn is_account_quarantined(&self, account_id: &str) -> bool {
-        let now = self.clock.millis();
-        let state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
-        state.account_overloads.get(account_id).is_some_and(|acct| {
-            now < acct.quarantine_until || acct.probe_owner.is_some() || acct.quarantine_level > 0
-        })
+    fn is_account_quarantined(&self, _account_id: &str) -> bool {
+        false
     }
 
     fn is_account_model_in_cooldown(&self, account_id: &str, model: &str) -> bool {
         let now = self.clock.millis();
         let state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
-        if state
-            .account_overloads
-            .get(account_id)
-            .is_some_and(|acct| now < acct.quarantine_until || acct.probe_owner.is_some())
-        {
-            return true;
-        }
         let key = CircuitKey {
             account: account_id.to_owned(),
             model: model.to_owned(),

@@ -115,8 +115,13 @@ pub(super) fn is_retry_safe_metadata(event_type: &str, value: Option<&Value>) ->
         return false;
     };
     match event_type {
-        "response.created" | "response.in_progress" | "response.queued" | "ping" => {
+        "response.created"
+        | "response.in_progress"
+        | "response.queued"
+        | "response.metadata"
+        | "ping" => {
             content_free_output(value.pointer("/response/output"))
+                && content_free_output(value.get("output"))
         }
         "codex.rate_limits" | "keepalive" => true,
         "response.output_item.added" | "response.output_item.done" => value
@@ -151,6 +156,7 @@ pub(super) fn is_content_boundary(event_type: &str, value: Option<&Value>) -> bo
         "response.created"
             | "response.in_progress"
             | "response.queued"
+            | "response.metadata"
             | "response.output_item.added"
             | "response.output_item.done"
             | "response.content_part.added"

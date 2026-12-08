@@ -818,6 +818,21 @@ pub(in super::super) fn execute_candidate_sequence(
                 context.effective_account_inflight_limit(),
             )
         };
+        let account_guard = match account_guard {
+            Some(guard) => Some(guard),
+            None if dynamic_enabled
+                && !has_more_candidates
+                && attempted_account_ids.is_empty()
+                && dynamic_pool::is_account_model_in_cooldown(&account.id, effective_model)
+                && !super::super::super::is_account_in_cooldown(&account.id) =>
+            {
+                super::super::super::try_acquire_account_inflight(
+                    &account.id,
+                    context.effective_account_inflight_limit(),
+                )
+            }
+            None => None,
+        };
         let Some(account_guard) = account_guard else {
             let cooldown_skip = dynamic_enabled
                 && dynamic_pool::is_account_model_in_cooldown(&account.id, effective_model);

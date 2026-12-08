@@ -1404,3 +1404,28 @@ fn overload_preflight_commits_non_empty_done_and_encrypted_reasoning() {
         );
     }
 }
+
+#[test]
+fn overload_preflight_buffers_past_response_metadata_before_overload_failure() {
+    let sequence = format!(
+        "{}{}{}{}",
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"output\":[]}}\n\n",
+        "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"output\":[]}}\n\n",
+        "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"response\":{\"id\":\"resp_meta\"}}\n\n",
+        OVERLOAD_EVENT
+    );
+    assert_eq!(
+        super::classify_prefix(sequence.as_bytes(), false, true),
+        PrefixDecision::Overload
+    );
+
+    let meta_with_output = r#"event: response.metadata
+data: {"type":"response.metadata","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}
+
+"#;
+    let body = format!("{meta_with_output}{OVERLOAD_EVENT}");
+    assert_eq!(
+        super::classify_prefix(body.as_bytes(), false, true),
+        PrefixDecision::Deliver
+    );
+}
