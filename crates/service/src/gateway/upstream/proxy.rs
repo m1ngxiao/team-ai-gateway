@@ -58,6 +58,18 @@ fn account_has_capacity(account_ids: &[String], limit: usize) -> bool {
         .any(|account_id| super::super::account_inflight_count(account_id) < limit)
 }
 
+const ENV_ACCOUNT_CAPACITY_WAIT_TIMEOUT_MS: &str =
+    "CODEXMANAGER_ACCOUNT_CAPACITY_WAIT_TIMEOUT_MS";
+const DEFAULT_ACCOUNT_CAPACITY_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+fn account_capacity_wait_timeout() -> Duration {
+    let millis = std::env::var(ENV_ACCOUNT_CAPACITY_WAIT_TIMEOUT_MS)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ACCOUNT_CAPACITY_WAIT_TIMEOUT_MS);
+    Duration::from_millis(millis)
+}
+
 fn wait_for_account_capacity(
     account_ids: &[String],
     limit: usize,
@@ -1607,7 +1619,7 @@ pub(in super::super) fn proxy_validated_request(
             &setup.candidate_account_ids,
             context.effective_account_inflight_limit(),
             request_deadline,
-            Duration::from_secs(30),
+            account_capacity_wait_timeout(),
         )
     {
         let message = "账号并发已满，请稍后重试";

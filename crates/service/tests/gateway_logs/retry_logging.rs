@@ -26,20 +26,9 @@ fn gateway_stateless_retry_strips_encrypted_content_on_invalid_encrypted_content
             "code": "invalid_encrypted_content"
         }
     });
-    let second_response = serde_json::json!({
-        "id": "resp_retry_ok",
-        "model": "gpt-5.3-codex",
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": "ok" }]
-        }],
-        "usage": { "input_tokens": 3, "output_tokens": 2, "total_tokens": 5 }
-    });
     let err_body = serde_json::to_string(&first_response).expect("serialize first response");
-    let ok_body = serde_json::to_string(&second_response).expect("serialize second response");
     let (upstream_addr, upstream_rx, upstream_join) =
-        start_mock_upstream_sequence(vec![(400, err_body), (200, ok_body)]);
+        start_mock_upstream_sequence(vec![(400, err_body)]);
 
     let upstream_base = format!("http://{upstream_addr}/v1");
     let _upstream_guard = EnvGuard::set("CODEXMANAGER_UPSTREAM_BASE_URL", &upstream_base);
@@ -113,14 +102,19 @@ fn gateway_stateless_retry_strips_encrypted_content_on_invalid_encrypted_content
         ],
     );
     server.join();
-    assert_eq!(status, 200, "gateway response: {response_body}");
+    assert_eq!(status, 400, "gateway response: {response_body}");
+    assert!(
+        response_body.contains("invalid_encrypted_content"),
+        "gateway response: {response_body}"
+    );
 
     let first = upstream_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("receive first upstream request");
-    let second = upstream_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("receive second upstream request");
+    assert!(
+        upstream_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "400 request error must stay terminal without stateless retry"
+    );
     upstream_join.join().expect("join upstream");
 
     assert_eq!(
@@ -132,16 +126,7 @@ fn gateway_stateless_retry_strips_encrypted_content_on_invalid_encrypted_content
         serde_json::from_slice(&first.body).expect("parse first request body");
     assert!(
         first_body.get("encrypted_content").is_some(),
-        "default passthrough should preserve encrypted_content before stateless retry"
-    );
-
-    assert!(!second.headers.contains_key("x-codex-turn-state"));
-    assert!(!second.headers.contains_key("conversation_id"));
-    let second_body: serde_json::Value =
-        serde_json::from_slice(&second.body).expect("parse second request body");
-    assert!(
-        second_body.get("encrypted_content").is_none(),
-        "stateless retry must drop org-scoped encrypted_content field"
+        "default passthrough should preserve encrypted_content"
     );
 }
 

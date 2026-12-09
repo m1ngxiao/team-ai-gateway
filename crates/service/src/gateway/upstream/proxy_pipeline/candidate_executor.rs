@@ -487,7 +487,8 @@ pub(in super::super) fn execute_candidate_sequence(
     let usage_snapshots = usage_snapshots_for_candidate_plans(storage, &candidates);
     let dynamic_enabled =
         dynamic_pool::enabled() && path.split('?').next() == Some("/v1/responses");
-    let aggressive_overload_failover = dynamic_enabled && aggressive_retry_enabled();
+    let aggressive_overload_failover =
+        path.split('?').next() == Some("/v1/responses") && aggressive_retry_enabled();
     let mut overload_budget =
         OverloadRetryBudget::with_max_backups(if aggressive_overload_failover { 2 } else { 1 });
     // Official upstream normalization may remove stored-history references. Check

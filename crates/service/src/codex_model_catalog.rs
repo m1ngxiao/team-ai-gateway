@@ -928,7 +928,23 @@ fn model_catalog_sync_interval_secs() -> u64 {
         .max(MIN_MODEL_CATALOG_SYNC_INTERVAL_SECS)
 }
 
+fn official_model_catalog_sync_enabled() -> bool {
+    if let Ok(raw) = std::env::var("CODEXMANAGER_OFFICIAL_MODEL_CATALOG_SYNC_ENABLED") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+    }
+    std::env::var_os("CODEXMANAGER_TEST_DB_DIR").is_none_or(|v| v.is_empty())
+}
+
 fn sync_official_model_catalog_once() {
+    if !official_model_catalog_sync_enabled() {
+        return;
+    }
     let Some(storage) = crate::storage_helpers::open_storage() else {
         return;
     };

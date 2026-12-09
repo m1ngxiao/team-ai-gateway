@@ -514,6 +514,7 @@ fn positive_account_cap_rejects_overbooking_and_recovers_after_completion() {
     let db = dir.join("codexmanager.db");
     let _db_guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db.to_str().unwrap());
     let _cap = EnvGuard::set("CODEXMANAGER_ACCOUNT_MAX_INFLIGHT", "1");
+    let _cap_wait = EnvGuard::set("CODEXMANAGER_ACCOUNT_CAPACITY_WAIT_TIMEOUT_MS", "200");
     // At least three stream workers are required to exercise account admission;
     // otherwise the third request waits outside the account-cap code entirely.
     let _stream_min = EnvGuard::set("CODEXMANAGER_HTTP_STREAM_WORKER_MIN", "4");
