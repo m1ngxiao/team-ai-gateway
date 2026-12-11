@@ -777,6 +777,7 @@ export function normalizeApiKey(item: unknown): ApiKey | null {
     accountGroupFilter: asString(source.accountGroupFilter ?? source.account_group_filter) || null,
     aggregateApiUrl: asString(source.aggregateApiUrl ?? source.aggregate_api_url) || null,
     quotaLimitTokens: toNullableNumber(source.quotaLimitTokens ?? source.quota_limit_tokens),
+    weeklyLimitCents: toNullableNumber(source.weeklyLimitCents ?? source.weekly_limit_cents),
     protocol: asString(source.protocolType ?? source.protocol_type) || "openai_compat",
     clientType: asString(source.clientType ?? source.client_type),
     authScheme: asString(source.authScheme ?? source.auth_scheme),

@@ -774,4 +774,31 @@ fn weekly_quota_overview_reports_key_and_account_usage() {
     assert_eq!(account_item["limitCents"], account_limit);
     assert_eq!(account_item["remainingCents"], account_limit - 5_678);
     assert_eq!(account_item["resetAt"], reset_at);
+    assert_eq!(account_item["forceEnabled"], false);
+
+    // Per-key unlimited override and force_enabled account propagate cleanly
+    storage
+        .set_key_weekly_limit_cents("weekly-key", Some(0))
+        .expect("set key unlimited");
+    storage
+        .update_account_status("weekly-account", "force_enabled")
+        .expect("set account force_enabled");
+    let updated = read_weekly_quota_overview_with_storage(&storage).expect("updated overview");
+    let updated_key = updated["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["keyId"] == "weekly-key")
+        .unwrap();
+    assert_eq!(updated_key["limitCents"], 0);
+    assert_eq!(updated_key["unlimited"], true);
+    assert_eq!(updated_key["remainingCents"], 0);
+    let updated_acct = updated["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["accountId"] == "weekly-account")
+        .unwrap();
+    assert_eq!(updated_acct["status"], "force_enabled");
+    assert_eq!(updated_acct["forceEnabled"], true);
 }

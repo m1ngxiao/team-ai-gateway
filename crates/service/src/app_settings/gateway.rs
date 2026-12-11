@@ -242,6 +242,13 @@ pub fn set_gateway_account_max_inflight(limit: usize) -> Result<usize, String> {
         APP_SETTING_GATEWAY_ACCOUNT_MAX_INFLIGHT_KEY,
         Some(&applied.to_string()),
     )?;
+    if let Some(storage) = crate::storage_helpers::open_storage() {
+        let _ = storage.upsert_gateway_public_policy(
+            codexmanager_core::storage::key_weekly_limit_cents(),
+            gateway::key_max_concurrency() as i64,
+            applied as i64,
+        );
+    }
     Ok(applied)
 }
 

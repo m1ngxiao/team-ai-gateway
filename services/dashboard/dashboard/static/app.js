@@ -368,13 +368,71 @@ function buildCircleRing(percent, toneClass, centerTop, centerBottom) {
 }
 
 function buildSlotPips(activeCount, capacity = 5) {
-  const count = clamp(Number(activeCount) || 0, 0, capacity);
-  const activeClass = count >= capacity ? "slot-pip is-active is-full" : count >= capacity - 1 ? "slot-pip is-active is-high" : "slot-pip is-active";
+  const safeCap = Math.max(1, Number(capacity) || 5);
+  const count = clamp(Number(activeCount) || 0, 0, safeCap);
+  const pipCount = clamp(safeCap, 1, 10);
+  const filledPips = safeCap <= 10 ? count : Math.round((count / safeCap) * pipCount);
+  const activeClass = count >= safeCap ? "slot-pip is-active is-full" : count >= safeCap - 1 ? "slot-pip is-active is-high" : "slot-pip is-active";
   const pips = el("span", "slot-pips");
-  for (let i = 0; i < capacity; i += 1) {
-    pips.append(el("span", i < count ? activeClass : "slot-pip"));
+  for (let i = 0; i < pipCount; i += 1) {
+    pips.append(el("span", i < filledPips ? activeClass : "slot-pip"));
   }
   return pips;
+}
+
+function defaultWeeklyLimitCents() {
+  const raw = snapshot?.policy?.key_weekly_limit_cents;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 48000;
+}
+
+function keyMaxConcurrencyOf() {
+  const raw = snapshot?.policy?.key_max_concurrency;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 1 ? raw : 3;
+}
+
+function accountMaxInflightOf() {
+  const raw = snapshot?.policy?.account_max_inflight;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 5;
+}
+
+function keyLimitCentsOf(k) {
+  if (!k) return defaultWeeklyLimitCents();
+  if (k.weekly_unlimited === true) return 0;
+  if (typeof k.weekly_limit_cents === "number" && Number.isFinite(k.weekly_limit_cents) && k.weekly_limit_cents >= 0) {
+    return k.weekly_limit_cents;
+  }
+  return defaultWeeklyLimitCents();
+}
+
+function isKeyUnlimited(k) {
+  return keyLimitCentsOf(k) === 0;
+}
+
+function keyRemainingCentsOf(k) {
+  const limit = keyLimitCentsOf(k);
+  if (limit === 0) return Infinity;
+  if (typeof k.weekly_remaining_cents === "number" && Number.isFinite(k.weekly_remaining_cents)) {
+    return Math.max(0, k.weekly_remaining_cents);
+  }
+  return Math.max(0, limit - (k.weekly_used_cents || 0));
+}
+
+function formatPolicyLimitShort(cents) {
+  if (cents === 0) return "无限制";
+  return `$${(cents / 100).toFixed(cents % 100 === 0 ? 0 : 2)}`;
+}
+
+function syncPolicyRibbon() {
+  const ribbon = byId("topbar-policy-ribbon");
+  if (!ribbon || !snapshot) return;
+  const limitCents = defaultWeeklyLimitCents();
+  const keyConc = keyMaxConcurrencyOf();
+  const acctCap = accountMaxInflightOf();
+  const acctCount = (snapshot.accounts || []).length;
+  const limitPart = limitCents === 0 ? "周限额 不限制" : `周上限 ${formatPolicyLimitShort(limitCents)}`;
+  const capPart = acctCap === 0 ? "单号并发不限" : `单号 ${acctCap} 并发`;
+  const poolPart = acctCount > 0 ? `${acctCount}×号池 · ${capPart}` : capPart;
+  ribbon.textContent = `${limitPart} · ${keyConc}并发排队 · ${poolPart}`;
 }
 
 function currentKeys() {
@@ -451,8 +509,8 @@ function syncMemberSelectors() {
     const opts = [el("option", "", placeholder)];
     opts[0].value = "";
     for (const k of keys) {
-      const rem = fmtCents(k.weekly_remaining_cents ?? (k.weekly_limit_cents || 48000));
-      const label = k.status === "disabled" ? `${k.label} (已停用)` : `${k.label} · 余 ${rem}`;
+      const remText = isKeyUnlimited(k) ? "不限额" : `余 ${fmtCents(keyRemainingCentsOf(k))}`;
+      const label = k.status === "disabled" ? `${k.label} (已停用)` : `${k.label} · ${remText}`;
       const opt = el("option", "", label);
       opt.value = k.id;
       opts.push(opt);
@@ -512,7 +570,7 @@ function renderPersonalCabin() {
 
     const chips = el("div", "chip-cloud");
     for (const item of topActive) {
-      const rem = fmtCents(item.weekly_remaining_cents ?? (item.weekly_limit_cents || 48000));
+      const rem = isKeyUnlimited(item) ? "不限额" : fmtCents(keyRemainingCentsOf(item));
       const chip = el("button", "member-chip", item.label, el("span", "member-chip-amt", rem));
       chip.type = "button";
       chip.addEventListener("click", () => selectMember(item.id));
@@ -521,12 +579,23 @@ function renderPersonalCabin() {
 
     const totalTeamUsedToday = snapshot?.totals?.today?.estimated_usd || 0;
     const maxMemberUsed = keys.reduce((mx, k) => Math.max(mx, k.weekly_used_cents || 0), 0);
-    const healthyCount = keys.filter((k) => k.status === "enabled" && (k.weekly_remaining_cents ?? (k.weekly_limit_cents || 48000)) > 4800).length;
+    const defaultLimit = defaultWeeklyLimitCents();
+    const healthyCount = keys.filter((k) => {
+      if (k.status !== "enabled") return false;
+      if (isKeyUnlimited(k)) return true;
+      return keyRemainingCentsOf(k) > Math.max(100, Math.round(keyLimitCentsOf(k) * 0.1));
+    }).length;
 
     const summaryStats = el(
       "div",
       "personal-stats-grid",
-      el("div", "stat-tile", el("span", "stat-tile-label", "全队个人周上限"), el("span", "stat-tile-val num", "$480.00"), el("span", "stat-tile-sub", "滚动 168 小时释放")),
+      el(
+        "div",
+        "stat-tile",
+        el("span", "stat-tile-label", "全队默认周上限"),
+        el("span", "stat-tile-val num", defaultLimit === 0 ? "无限制" : fmtCents(defaultLimit)),
+        el("span", "stat-tile-sub", defaultLimit === 0 ? "支持单 Key 独立限额" : "滚动 168 小时释放")
+      ),
       el("div", "stat-tile", el("span", "stat-tile-label", "成员余量充足"), el("span", "stat-tile-val num", `${healthyCount} / ${keys.length}`), el("span", "stat-tile-sub", `最高已用 ${fmtCents(maxMemberUsed)}`)),
       el("div", "stat-tile", el("span", "stat-tile-label", "团队今日参考消耗"), el("span", "stat-tile-val num", fmtUsd(totalTeamUsedToday)), el("span", "stat-tile-sub", "点击姓名秒查个人账单"))
     );
@@ -536,6 +605,10 @@ function renderPersonalCabin() {
     cta.type = "button";
     cta.addEventListener("click", openTerminalModal);
 
+    const headingCopy = defaultLimit === 0
+      ? "点击你的名字，查看个人用量与专属额度"
+      : `点击你的名字，锁定专属 ${formatPolicyLimitShort(defaultLimit)} 滚动额度`;
+
     body.replaceChildren(
       el(
         "div",
@@ -543,7 +616,7 @@ function renderPersonalCabin() {
         el(
           "div",
           "onboarding-copy",
-          el("h3", "", "点击你的名字，锁定专属 $480 滚动额度"),
+          el("h3", "", headingCopy),
           el("p", "", "选择后浏览器会自动记住你的视角；随时可核对个人剩余额度、下一笔历史消费何时释放以及专属报错详情。")
         ),
         chips.childNodes.length ? chips : el("p", "muted", "暂无活跃成员 Key 记录。"),
@@ -554,16 +627,21 @@ function renderPersonalCabin() {
     return;
   }
 
-  const limitCents = selected.weekly_limit_cents || 48000;
-  const usedCents = clamp(selected.weekly_used_cents || 0, 0, limitCents);
-  const remCents = selected.weekly_remaining_cents ?? Math.max(0, limitCents - usedCents);
-  const remPct = clamp((remCents / limitCents) * 100, 0, 100);
-  const usedPct = clamp((usedCents / limitCents) * 100, 0, 100);
-  const tone = selected.status === "disabled" ? "rose" : remCents === 0 ? "rose" : remPct <= 25 ? "amber" : "emerald";
+  const unlimited = isKeyUnlimited(selected);
+  const limitCents = keyLimitCentsOf(selected);
+  const rawUsedCents = Math.max(0, selected.weekly_used_cents || 0);
+  const usedCents = unlimited ? rawUsedCents : clamp(rawUsedCents, 0, limitCents);
+  const remCents = unlimited ? 0 : keyRemainingCentsOf(selected);
+  const remPct = unlimited ? 100 : clamp((remCents / limitCents) * 100, 0, 100);
+  const usedPct = unlimited ? 0 : clamp((usedCents / limitCents) * 100, 0, 100);
+  const tone = selected.status === "disabled" ? "rose" : unlimited ? "emerald" : remCents === 0 ? "rose" : remPct <= 25 ? "amber" : "emerald";
 
   if (selected.status === "disabled") {
     pill.textContent = "Key 已停用";
     pill.setAttribute("class", "status-pill tone-rose");
+  } else if (unlimited) {
+    pill.textContent = "不限额 · 无周上限";
+    pill.setAttribute("class", "status-pill tone-emerald");
   } else if (remCents === 0) {
     pill.textContent = "周额度已用尽 · 等待释放";
     pill.setAttribute("class", "status-pill tone-rose");
@@ -575,23 +653,34 @@ function renderPersonalCabin() {
     pill.setAttribute("class", "status-pill tone-emerald");
   }
 
-  const ring = buildCircleRing(remPct, tone, fmtPct(remPct, 0), "剩余可用");
+  const ring = unlimited
+    ? buildCircleRing(100, tone, "∞", "不限额")
+    : buildCircleRing(remPct, tone, fmtPct(remPct, 0), "剩余可用");
+  const tokenCapNote = selected.quota_limit_tokens
+    ? ` · Token 上限 ${fmtTokens(selected.quota_limit_tokens)}`
+    : "";
   const heroRight = el(
     "div",
     "",
     el("span", "personal-amount-label", `${selected.label} · ${selected.group_name || "全部分组"}`),
-    el("div", "hero-number", fmtCents(remCents)),
-    el("div", "hero-subline num", `7 天累计已用 ${fmtCents(usedCents)} / 上限 ${fmtCents(limitCents)}（已用 ${fmtPct(usedPct, 1)}）`),
+    el("div", "hero-number", unlimited ? "无限制" : fmtCents(remCents)),
+    el(
+      "div",
+      "hero-subline num",
+      unlimited
+        ? `7 天累计已用 ${fmtCents(usedCents)} / 无周上限（仅统计参考消耗${tokenCapNote}）`
+        : `7 天累计已用 ${fmtCents(usedCents)} / 上限 ${fmtCents(limitCents)}（已用 ${fmtPct(usedPct, 1)}${tokenCapNote}）`
+    ),
     buildLinearMeter(remPct, tone)
   );
 
-  let releaseVal = "满额可用";
-  let releaseSub = "近 7 天暂无待释放账单";
-  if (usedCents > 0 && selected.next_release_at) {
+  let releaseVal = unlimited ? "无需释放" : "满额可用";
+  let releaseSub = unlimited ? "该 Key 未设滚动 7 天美元上限" : "近 7 天暂无待释放账单";
+  if (!unlimited && usedCents > 0 && selected.next_release_at) {
     const relAmt = selected.next_release_cents > 0 ? `+${fmtCents(selected.next_release_cents)}` : "即将释放";
     releaseVal = `${relAmt} · ${fmtCountdown(selected.next_release_at, nowSec)}`;
     releaseSub = `${fmtTime(selected.next_release_at)} 自动滑出`;
-  } else if (usedCents > 0) {
+  } else if (!unlimited && usedCents > 0) {
     releaseVal = "滑动计算中";
     releaseSub = "等待下次账单快照刷新";
   }
@@ -647,15 +736,18 @@ function accountRemainingDisplay(acct, nowSec) {
   if (rem === null || rem === undefined) {
     return { pctText: "待采集", pctNum: 0, tone: "muted", resetText: "等待网关同步最新上游窗口" };
   }
-  const tone = acct.status !== "enabled" ? "muted" : quotaTone(rem);
-  const resetText = resetAt
+  const baseResetText = resetAt
     ? resetExpired
       ? `窗口已到点 (${fmtTime(resetAt)}) · 待下次请求刷新`
       : `${fmtCountdown(resetAt, nowSec)}后重置 (${fmtTime(resetAt)})`
     : staleSnap
       ? `上次采样 ${fmtTime(acct.captured_at)}`
       : "周窗口计时中";
-  return { pctText: fmtPct(rem, 1), pctNum: rem, tone, resetText };
+  if (rem <= 0 && acct.force_enabled && acct.status === "enabled") {
+    return { pctText: fmtPct(rem, 1), pctNum: rem, tone: "sky", resetText: `已强制突破限额 · ${baseResetText}` };
+  }
+  const tone = acct.status !== "enabled" ? "muted" : quotaTone(rem);
+  return { pctText: fmtPct(rem, 1), pctNum: rem, tone, resetText: baseResetText };
 }
 
 function renderPoolCabin() {
@@ -682,15 +774,19 @@ function renderPoolCabin() {
 
   const validPcts = accounts.map((a) => a.primary?.remaining_percent).filter((v) => typeof v === "number");
   const avgRem = validPcts.length ? validPcts.reduce((s, v) => s + v, 0) / validPcts.length : null;
-  const maxConc = accounts.length * 5;
+  const maxPerAcct = accountMaxInflightOf();
+  const maxConc = maxPerAcct > 0 ? accounts.length * maxPerAcct : 0;
   const totalInflight = liveState && liveState.available ? liveState.total : null;
+  const totalConcText = maxPerAcct === 0
+    ? (totalInflight === null ? "— 路" : `${totalInflight} 路 (不限)`)
+    : (totalInflight === null ? `— / ${maxConc}` : `${totalInflight} / ${maxConc} 路`);
 
   const summaryBar = el(
     "div",
     "pool-summary-bar",
     el("span", "", "号池平均剩余 ", el("strong", "num", avgRem === null ? "—" : fmtPct(avgRem, 1))),
-    el("span", "", "当前实时总并发 ", el("strong", "num", totalInflight === null ? `— / ${maxConc}` : `${totalInflight} / ${maxConc} 路`)),
-    el("span", "", "单号并发上限 ", el("strong", "num", "5 路"))
+    el("span", "", "当前实时总并发 ", el("strong", "num", totalConcText)),
+    el("span", "", "单号并发上限 ", el("strong", "num", maxPerAcct === 0 ? "不限制" : `${maxPerAcct} 路`))
   );
 
   const list = el("div", "pool-account-list");
@@ -701,6 +797,20 @@ function renderPoolCabin() {
     const reqInfo = acct.today_requests > 0
       ? `今日 ${fmtInt(acct.today_requests)} 次${acct.today_success_rate != null ? ` (${fmtPct(acct.today_success_rate, 1)})` : ""}`
       : "今日暂无调度";
+    const slotGroup = maxPerAcct === 0
+      ? el(
+          "span",
+          "slot-group",
+          el("span", "", "当前并发"),
+          el("span", "num", liveState && liveState.available ? `${inflight} 路 (不限)` : "— (不限)")
+        )
+      : el(
+          "span",
+          "slot-group",
+          el("span", "", "并发槽位"),
+          buildSlotPips(inflight, maxPerAcct),
+          el("span", "num", liveState && liveState.available ? `${inflight}/${maxPerAcct}` : `—/${maxPerAcct}`)
+        );
 
     list.append(
       el(
@@ -715,6 +825,7 @@ function renderPoolCabin() {
             el("span", "pool-account-name", `${acct.label}`),
             el("span", "badge tone-sky", (acct.plan || "pro").toUpperCase()),
             el("span", `badge tone-${statusMeta.tone}`, statusMeta.label),
+            acct.force_enabled ? el("span", "badge tone-amber", "突破限额") : null,
             acct.proxy_state === "configured" ? el("span", "badge tone-emerald", "美西独立专线") : null
           ),
           el("span", `pool-account-pct num tone-${win.tone}`, win.pctText)
@@ -723,13 +834,7 @@ function renderPoolCabin() {
         el(
           "div",
           "pool-account-meta",
-          el(
-            "span",
-            "slot-group",
-            el("span", "", "并发槽位"),
-            buildSlotPips(inflight, 5),
-            el("span", "num", liveState && liveState.available ? `${inflight}/5` : `—/5`)
-          ),
+          slotGroup,
           el("span", "num", `7d 参考 ${fmtCents(acct.weekly_used_cents)}`),
           el("span", "", reqInfo),
           el("span", "num", win.resetText)
@@ -1243,19 +1348,40 @@ function renderKeysView() {
     return true;
   });
 
+  const defaultLimit = defaultWeeklyLimitCents();
+  const quotaHead = byId("keys-quota-col-head");
+  if (quotaHead) {
+    quotaHead.textContent = defaultLimit === 0
+      ? "滚动 7 天限额 / 已用"
+      : `${formatPolicyLimitShort(defaultLimit)} 滚动 7 天剩余 / 已用`;
+  }
+
   filtered.sort((a, b) => {
-    if (sortMode === "remaining_asc") return (a.weekly_remaining_cents ?? (a.weekly_limit_cents || 48000)) - (b.weekly_remaining_cents ?? (b.weekly_limit_cents || 48000));
+    if (sortMode === "remaining_asc") {
+      const ra = keyRemainingCentsOf(a);
+      const rb = keyRemainingCentsOf(b);
+      if (ra !== rb) return ra - rb;
+      return (b.weekly_used_cents || 0) - (a.weekly_used_cents || 0);
+    }
     if (sortMode === "today_desc") return (b.usage?.today?.requests || 0) - (a.usage?.today?.requests || 0);
     if (sortMode === "recent_desc") return (b.last_used_at || 0) - (a.last_used_at || 0);
     return (b.weekly_used_cents || 0) - (a.weekly_used_cents || 0) || (b.usage?.week?.requests || 0) - (a.usage?.week?.requests || 0);
   });
 
   const enabled = keys.filter((k) => k.status === "enabled").length;
-  const nearLimit = keys.filter((k) => (k.weekly_remaining_cents ?? (k.weekly_limit_cents || 48000)) <= 4800).length;
+  const unlimitedCount = keys.filter((k) => isKeyUnlimited(k)).length;
+  const nearLimit = keys.filter((k) => {
+    if (isKeyUnlimited(k)) return false;
+    const lim = keyLimitCentsOf(k);
+    return keyRemainingCentsOf(k) <= Math.max(100, Math.round(lim * 0.1));
+  }).length;
   const total7dCents = keys.reduce((s, k) => s + (k.weekly_used_cents || 0), 0);
+  const nearLabel = defaultLimit === 0
+    ? "接近或到达个人周上限"
+    : `接近或到达 ${formatPolicyLimitShort(defaultLimit)} 上限`;
   byId("keys-summary-strip").replaceChildren(
-    el("div", "kpi-card", el("span", "kpi-label", "启用成员 Key"), el("span", "kpi-value num", `${enabled} / ${keys.length}`), el("span", "kpi-sub", "每人独立专属 Key")),
-    el("div", "kpi-card", el("span", "kpi-label", "接近或到达 $480 上限"), el("span", `kpi-value num ${nearLimit > 0 ? "tone-amber" : "tone-emerald"}`, `${nearLimit} 人`), el("span", "kpi-sub", "余量 <= $48.00 预警")),
+    el("div", "kpi-card", el("span", "kpi-label", "启用成员 Key"), el("span", "kpi-value num", `${enabled} / ${keys.length}`), el("span", "kpi-sub", unlimitedCount > 0 ? `其中 ${unlimitedCount} 个不限额` : "每人独立专属 Key")),
+    el("div", "kpi-card", el("span", "kpi-label", nearLabel), el("span", `kpi-value num ${nearLimit > 0 ? "tone-amber" : "tone-emerald"}`, `${nearLimit} 人`), el("span", "kpi-sub", "余量 <= 10% 预警（不限额除外）")),
     el("div", "kpi-card", el("span", "kpi-label", "当前成员 7 天已计费合计"), el("span", "kpi-value num", fmtCents(total7dCents)), el("span", "kpi-sub", "按滚动 168h 滑窗统计"))
   );
 
@@ -1270,14 +1396,18 @@ function renderKeysView() {
 
   tbody.replaceChildren(
     ...filtered.map((k) => {
-      const limitCents = k.weekly_limit_cents || 48000;
-      const usedCents = clamp(k.weekly_used_cents || 0, 0, limitCents);
-      const remCents = k.weekly_remaining_cents ?? Math.max(0, limitCents - usedCents);
-      const remPct = clamp((remCents / limitCents) * 100, 0, 100);
-      const tone = k.status === "disabled" ? "muted" : remCents === 0 ? "rose" : remPct <= 25 ? "amber" : "emerald";
-      const relStr = usedCents > 0 && k.next_release_at
-        ? `+${fmtCents(k.next_release_cents)} · ${fmtCountdown(k.next_release_at, nowSec)}`
-        : "满额 · 无待释放";
+      const unlimited = isKeyUnlimited(k);
+      const limitCents = keyLimitCentsOf(k);
+      const rawUsedCents = Math.max(0, k.weekly_used_cents || 0);
+      const usedCents = unlimited ? rawUsedCents : clamp(rawUsedCents, 0, limitCents);
+      const remCents = unlimited ? 0 : keyRemainingCentsOf(k);
+      const remPct = unlimited ? 100 : clamp((remCents / limitCents) * 100, 0, 100);
+      const tone = k.status === "disabled" ? "muted" : unlimited ? "emerald" : remCents === 0 ? "rose" : remPct <= 25 ? "amber" : "emerald";
+      const relStr = unlimited
+        ? "不限额 · 无需释放"
+        : usedCents > 0 && k.next_release_at
+          ? `+${fmtCents(k.next_release_cents)} · ${fmtCountdown(k.next_release_at, nowSec)}`
+          : "满额 · 无待释放";
       const isFocused = k.id === selectedKeyId;
       const pinBtn = el("button", `btn small ${isFocused ? "primary" : "subtle"}`, isFocused ? "当前视角" : "设为视角");
       pinBtn.type = "button";
@@ -1285,6 +1415,20 @@ function renderKeysView() {
         ev.stopPropagation();
         selectMember(isFocused ? "" : k.id);
       });
+      const quotaTop = unlimited
+        ? el("div", "meter-stack-top", el("strong", "num tone-emerald", "无限制"), el("span", "num muted", `已用 ${fmtCents(usedCents)}`))
+        : el(
+            "div",
+            "meter-stack-top",
+            el("strong", "num", `余 ${fmtCents(remCents)}`),
+            el(
+              "span",
+              "num muted",
+              limitCents !== defaultLimit
+                ? `已用 ${fmtCents(usedCents)} / ${formatPolicyLimitShort(limitCents)}`
+                : `已用 ${fmtCents(usedCents)}`
+            )
+          );
 
       const row = el(
         "tr",
@@ -1297,11 +1441,12 @@ function renderKeysView() {
           el(
             "div",
             "meter-stack",
-            el("div", "meter-stack-top", el("strong", "num", `余 ${fmtCents(remCents)}`), el("span", "num muted", `已用 ${fmtCents(usedCents)}`)),
-            buildLinearMeter(remPct, tone)
+            quotaTop,
+            buildLinearMeter(remPct, tone),
+            k.quota_limit_tokens ? el("div", "cell-sub num", `Token 上限 ${fmtTokens(k.quota_limit_tokens)}`) : null
           )
         ),
-        el("td", "num", el("div", "", relStr), el("div", "cell-sub", k.next_release_at && usedCents > 0 ? fmtTime(k.next_release_at) : "—")),
+        el("td", "num", el("div", "", relStr), el("div", "cell-sub", !unlimited && k.next_release_at && usedCents > 0 ? fmtTime(k.next_release_at) : "—")),
         el("td", "num", fmtInt(k.usage?.today?.requests || 0), el("div", "cell-sub", fmtUsd(k.usage?.today?.estimated_usd || 0))),
         el("td", "num", fmtTokens(k.usage?.week?.total_tokens || 0), el("div", "cell-sub", fmtUsd(k.usage?.week?.estimated_usd || 0))),
         el("td", "", pinBtn)
@@ -1314,9 +1459,11 @@ function renderKeysView() {
 
 function openMemberDrawer(keyItem) {
   const nowSec = Math.floor(Date.now() / 1000);
-  const limitCents = keyItem.weekly_limit_cents || 48000;
-  const usedCents = clamp(keyItem.weekly_used_cents || 0, 0, limitCents);
-  const remCents = keyItem.weekly_remaining_cents ?? Math.max(0, limitCents - usedCents);
+  const unlimited = isKeyUnlimited(keyItem);
+  const limitCents = keyLimitCentsOf(keyItem);
+  const rawUsedCents = Math.max(0, keyItem.weekly_used_cents || 0);
+  const usedCents = unlimited ? rawUsedCents : clamp(rawUsedCents, 0, limitCents);
+  const remCents = unlimited ? 0 : keyRemainingCentsOf(keyItem);
   const periods = [
     { name: "今日", data: keyItem.usage?.today },
     { name: "近 7 天", data: keyItem.usage?.week },
@@ -1329,12 +1476,33 @@ function openMemberDrawer(keyItem) {
     el(
       "div",
       "drawer-kv-grid",
-      el("div", "acct-fact", el("span", "", "$480 剩余额度"), el("strong", "num", fmtCents(remCents))),
+      el(
+        "div",
+        "acct-fact",
+        el("span", "", unlimited ? "滚动 7 天限额" : `${formatPolicyLimitShort(limitCents)} 剩余额度`),
+        el("strong", "num", unlimited ? "无限制" : fmtCents(remCents))
+      ),
       el("div", "acct-fact", el("span", "", "7 天已用"), el("strong", "num", fmtCents(usedCents))),
+      keyItem.quota_limit_tokens
+        ? el("div", "acct-fact", el("span", "", "Token 额度上限"), el("strong", "num", fmtTokens(keyItem.quota_limit_tokens)))
+        : null,
       el("div", "acct-fact", el("span", "", "所属分组"), el("strong", "", keyItem.group_name || "全部分组（未限制）")),
       el("div", "acct-fact", el("span", "", "最近活跃"), el("strong", "", fmtRelativeAge(keyItem.last_used_at, nowSec))),
       el("div", "acct-fact", el("span", "", "协议 / 策略"), el("strong", "mono", `${keyItem.protocol || "openai_compat"}`)),
-      el("div", "acct-fact", el("span", "", "下一次释放"), el("strong", "num", usedCents > 0 && keyItem.next_release_at ? `+${fmtCents(keyItem.next_release_cents)} · ${fmtTime(keyItem.next_release_at)}` : "暂无"))
+      el(
+        "div",
+        "acct-fact",
+        el("span", "", "下一次释放"),
+        el(
+          "strong",
+          "num",
+          unlimited
+            ? "不限额 · 无需释放"
+            : usedCents > 0 && keyItem.next_release_at
+              ? `+${fmtCents(keyItem.next_release_cents)} · ${fmtTime(keyItem.next_release_at)}`
+              : "暂无"
+        )
+      )
     ),
     ...periods.map((p) =>
       el(
@@ -1367,9 +1535,17 @@ function renderAccountsView() {
   const enabled = accounts.filter((a) => a.status === "enabled").length;
   const totalWeekCents = accounts.reduce((s, a) => s + (a.weekly_used_cents || 0), 0);
   const totalTodayReq = accounts.reduce((s, a) => s + (a.today_requests || 0), 0);
+  const maxPerAcct = accountMaxInflightOf();
+  const totalCap = maxPerAcct > 0 ? accounts.length * maxPerAcct : 0;
   byId("accounts-pool-summary").replaceChildren(
     el("div", "kpi-card", el("span", "kpi-label", "共享 GPT 账号数"), el("span", "kpi-value num", `${enabled} / ${accounts.length}`), el("span", "kpi-sub", "均分担团队请求轮询")),
-    el("div", "kpi-card", el("span", "kpi-label", "实时活跃并发"), el("span", "kpi-value num", liveState?.available ? `${liveState.total} / ${accounts.length * 5}` : "—"), el("span", "kpi-sub", "单账号硬并发上限 5 路")),
+    el(
+      "div",
+      "kpi-card",
+      el("span", "kpi-label", "实时活跃并发"),
+      el("span", "kpi-value num", liveState?.available ? (maxPerAcct === 0 ? `${liveState.total} 路` : `${liveState.total} / ${totalCap}`) : "—"),
+      el("span", "kpi-sub", maxPerAcct === 0 ? "单账号并发不限制" : `单账号硬并发上限 ${maxPerAcct} 路`)
+    ),
     el("div", "kpi-card", el("span", "kpi-label", "近 7 天号池参考总耗"), el("span", "kpi-value num", fmtCents(totalWeekCents)), el("span", "kpi-sub", `今日已路由 ${fmtInt(totalTodayReq)} 次请求`))
   );
 
@@ -1380,19 +1556,30 @@ function renderAccountsView() {
       const inflight = liveState?.available ? (liveAccounts[acct.id] || 0) : 0;
       const tech = el("details", "tech-details", el("summary", "", "查看管理员只读技术元数据"));
       tech.append(
-        el("div", "cell-sub", `公开 ID: ${acct.id} · 代理: ${acct.proxy_state} · 容量覆盖: ${acct.capacity_override ? "是" : "否"}`),
+        el("div", "cell-sub", `公开 ID: ${acct.id} · 代理: ${acct.proxy_state} · 容量覆盖: ${acct.capacity_override ? "是" : "否"} · 强制突破限额: ${acct.force_enabled ? "是" : "否"}`),
         acct.email ? el("div", "cell-sub", `账号标识: ${acct.email}`) : null,
         acct.reset_available_count != null ? el("div", "cell-sub num", `可用重置次数: ${acct.reset_available_count}`) : null,
         acct.spark_primary?.remaining_percent != null ? el("div", "cell-sub num", `Spark 窗口余量: ${fmtPct(acct.spark_primary.remaining_percent, 1)}`) : null,
         acct.subscription_renews_at ? el("div", "cell-sub", `订阅续期参考: ${fmtTime(acct.subscription_renews_at)}`) : null
       );
+      const inflightStrong = maxPerAcct === 0
+        ? el("strong", "slot-group num", liveState?.available ? `${inflight} 路 (不限)` : "— (不限)")
+        : el("strong", "slot-group num", buildSlotPips(inflight, maxPerAcct), liveState?.available ? `${inflight}/${maxPerAcct}` : `—/${maxPerAcct}`);
       return el(
         "div",
         "acct-detail-card",
         el(
           "div",
           "pool-account-top",
-          el("div", "pool-account-id", el("span", "pool-account-name", acct.label), el("span", "badge tone-sky", (acct.plan || "pro").toUpperCase()), el("span", `badge tone-${statusMeta.tone}`, statusMeta.label), acct.proxy_state === "configured" ? el("span", "badge tone-emerald", "美西独立专线") : null),
+          el(
+            "div",
+            "pool-account-id",
+            el("span", "pool-account-name", acct.label),
+            el("span", "badge tone-sky", (acct.plan || "pro").toUpperCase()),
+            el("span", `badge tone-${statusMeta.tone}`, statusMeta.label),
+            acct.force_enabled ? el("span", "badge tone-amber", "突破限额") : null,
+            acct.proxy_state === "configured" ? el("span", "badge tone-emerald", "美西独立专线") : null
+          ),
           el("span", `pool-account-pct num tone-${win.tone}`, win.pctText)
         ),
         buildLinearMeter(win.pctNum, win.tone),
@@ -1400,7 +1587,7 @@ function renderAccountsView() {
           "div",
           "acct-facts",
           el("div", "acct-fact", el("span", "", "所属分组"), el("strong", "", acct.group_name || "未分组")),
-          el("div", "acct-fact", el("span", "", "当前并发"), el("strong", "slot-group num", buildSlotPips(inflight, 5), liveState?.available ? `${inflight}/5` : "—/5")),
+          el("div", "acct-fact", el("span", "", "当前并发"), inflightStrong),
           el("div", "acct-fact", el("span", "", "下次窗口重置"), el("strong", "num", win.resetText)),
           el("div", "acct-fact", el("span", "", "7d / 今日调度"), el("strong", "num", `${fmtCents(acct.weekly_used_cents)} · 今日 ${fmtInt(acct.today_requests)} 次`))
         ),
@@ -1640,9 +1827,15 @@ function updateLiveUI({ redraw = true } = {}) {
     dot.setAttribute("class", "live-dot is-offline");
     return;
   }
-  const cap = Math.max(5, ((snapshot?.accounts || []).length || 3) * 5);
-  summary.textContent = `实时总并发 ${liveState.total} / ${cap}`;
-  dot.setAttribute("class", liveState.total >= cap - 2 ? "live-dot is-busy" : "live-dot");
+  const maxPerAcct = accountMaxInflightOf();
+  if (maxPerAcct === 0) {
+    summary.textContent = `实时总并发 ${liveState.total} 路 (不限)`;
+    dot.setAttribute("class", "live-dot");
+  } else {
+    const cap = Math.max(maxPerAcct, ((snapshot?.accounts || []).length || 3) * maxPerAcct);
+    summary.textContent = `实时总并发 ${liveState.total} / ${cap}`;
+    dot.setAttribute("class", liveState.total >= cap - 2 ? "live-dot is-busy" : "live-dot");
+  }
   if (redraw && activeView === "overview") renderPoolCabin();
   if (redraw && activeView === "accounts") renderAccountsView();
 }
@@ -1657,6 +1850,7 @@ function applySnapshotResponse(payload) {
   if (!selectedErrorDate) {
     selectedErrorDate = latestHealthDate();
   }
+  syncPolicyRibbon();
   syncMemberSelectors();
   renderActiveView();
   if (liveState) updateLiveUI({ redraw: false });
@@ -1906,7 +2100,26 @@ function copySnippetText(text, btn) {
 function buildTerminalPreviewText(selected, nowSec) {
   const label = selected ? selected.label : "示例成员";
   const status = selected ? String(selected.status || "active").toUpperCase() : "ACTIVE";
-  const limitCents = selected ? (selected.weekly_limit_cents || 48000) : 48000;
+  const padHeader = " ".repeat(60 - 11 - 10);
+  const rule = "─".repeat(60);
+  if (selected && isKeyUnlimited(selected)) {
+    const usedCents = Math.max(0, selected.weekly_used_cents || 0);
+    const statusline = `unlimited · $${(usedCents / 100).toFixed(2)} used (7d)`;
+    const card = [
+      `  GPT USAGE${padHeader}rolling 7d`,
+      `  ${rule}`,
+      `  MEMBER      ${label}`,
+      `  STATUS      ${status}`,
+      "",
+      `  UNLIMITED   no weekly USD cap`,
+      `  $${(usedCents / 100).toFixed(2)} used in rolling 7d window`,
+      "",
+      `  WINDOW      rolling 7 days (unlimited)`,
+      `  ${rule}`,
+    ].join("\n");
+    return { card, statusline };
+  }
+  const limitCents = selected ? keyLimitCentsOf(selected) : (defaultWeeklyLimitCents() || 48000);
   const usedCents = selected ? clamp(selected.weekly_used_cents || 0, 0, limitCents) : 5360;
   const remCents = Math.max(0, limitCents - usedCents);
   const pct = limitCents > 0 ? Math.min(100, (usedCents * 100) / limitCents) : 0;
@@ -1917,9 +2130,7 @@ function buildTerminalPreviewText(selected, nowSec) {
     : usedCents > 0
       ? "+$12.50 in 2h 30m · 2026-11-15 10:30"
       : "none (no billable usage in window)";
-  const padHeader = " ".repeat(60 - 11 - 10);
-  const rule = "─".repeat(60);
-  const statuslinePct = ((remCents * 100) / limitCents).toFixed(1);
+  const statuslinePct = limitCents > 0 ? ((remCents * 100) / limitCents).toFixed(1) : "100.0";
   const statusline = `$${(remCents / 100).toFixed(2)}/$${Math.round(limitCents / 100)} left (${statuslinePct}%)` +
     (usedCents > 0 && (selected?.next_release_at || !selected) ? " · next +$12.50 in 2h 30m" : "");
   const card = [
@@ -1982,7 +2193,11 @@ function renderTerminalModal() {
   const whoBadge = el(
     "span",
     selected ? "status-pill tone-emerald" : "status-pill tone-sky",
-    selected ? `当前成员预览：${selected.label} · 剩余 ${fmtCents(selected.weekly_remaining_cents ?? (selected.weekly_limit_cents || 48000))}` : "未选成员视角（显示示例卡片，选择右上角姓名即实时预览）"
+    selected
+      ? isKeyUnlimited(selected)
+        ? `当前成员预览：${selected.label} · 不限额 (7天已用 ${fmtCents(selected.weekly_used_cents || 0)})`
+        : `当前成员预览：${selected.label} · 剩余 ${fmtCents(keyRemainingCentsOf(selected))}`
+      : "未选成员视角（显示示例卡片，选择右上角姓名即实时预览）"
   );
 
   const toolbar = el(

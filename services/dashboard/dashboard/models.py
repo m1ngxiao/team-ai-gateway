@@ -44,6 +44,7 @@ class Account(ClosedModel):
     group_name: str | None = Field(default=None, min_length=1, max_length=128)
     plan: Literal["pro", "plus", "team", "business", "enterprise", "free", "unknown"]
     status: Literal["enabled", "disabled", "unavailable", "unknown"]
+    force_enabled: bool = False
     primary: Window
     secondary: Window
     captured_at: int | None = Field(default=None, ge=0)
@@ -121,6 +122,7 @@ class Key(ClosedModel):
     weekly_used_cents: int = Field(default=0, ge=0, le=9007199254740991)
     weekly_limit_cents: int = Field(default=48000, ge=0, le=9007199254740991)
     weekly_remaining_cents: int = Field(default=48000, ge=0, le=9007199254740991)
+    weekly_unlimited: bool = False
     next_release_at: int | None = Field(default=None, ge=0)
     next_release_cents: int = Field(default=0, ge=0, le=9007199254740991)
     is_historical: bool = False
@@ -275,6 +277,12 @@ class TerminalOrigins(ClosedModel):
     intranet: TerminalOriginItem | None = None
 
 
+class SnapshotPolicy(ClosedModel):
+    key_weekly_limit_cents: int = Field(default=48000, ge=0, le=9007199254740991)
+    key_max_concurrency: int = Field(default=3, ge=1, le=64)
+    account_max_inflight: int = Field(default=5, ge=0, le=256)
+
+
 class Snapshot(ClosedModel):
     schema_version: Literal[1]
     generated_at: int = Field(ge=0)
@@ -293,3 +301,4 @@ class Snapshot(ClosedModel):
     recent_failures: list[FailureLog] = Field(default_factory=list, max_length=250)
     speed: SpeedStats | None = None
     terminal_origins: TerminalOrigins | None = None
+    policy: SnapshotPolicy | None = None

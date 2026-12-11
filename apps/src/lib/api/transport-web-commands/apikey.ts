@@ -7,6 +7,7 @@ const API_KEY_UPDATE_PRESENCE_MARKERS = [
   "hasRoutingConfig",
   "hasAccountGroupFilter",
   "hasQuotaLimitTokens",
+  "hasWeeklyLimitCents",
 ] as const;
 
 export function mapApiKeyUpdateParams(params?: InvokeParams): InvokeParams {

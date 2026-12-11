@@ -15,6 +15,7 @@ export interface ApiKeyUpdatePayload {
   accountPlanFilter?: string | null;
   accountGroupFilter?: string | null;
   quotaLimitTokens?: number | null;
+  weeklyLimitCents?: number | null;
 }
 
 export function buildApiKeyUpdateInvokePayload(
@@ -64,6 +65,10 @@ export function buildApiKeyUpdateInvokePayload(
   if ("quotaLimitTokens" in params) {
     payload.hasQuotaLimitTokens = true;
     payload.quotaLimitTokens = params.quotaLimitTokens ?? null;
+  }
+  if ("weeklyLimitCents" in params) {
+    payload.hasWeeklyLimitCents = true;
+    payload.weeklyLimitCents = params.weeklyLimitCents ?? null;
   }
   return payload;
 }

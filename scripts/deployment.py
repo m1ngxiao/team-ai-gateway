@@ -124,7 +124,8 @@ def validate_config(config, root):
                       "/run/dashboard/collector.json": ("private/collector.json", True),
                       "/data": ("data/dashboard", False)},
         "dashboard": {"/data": ("data/dashboard", True),
-                      "/run/dashboard/auth.json": ("private/auth.json", True)},
+                      "/run/dashboard/auth.json": ("private/auth.json", True),
+                      "/run/dashboard/collector.json": ("private/collector.json", True)},
     }
     host_ports = set()
     for name, service in services.items():
@@ -187,7 +188,7 @@ def verify_runtime(root, selected):
     if "collector" in selected:
         required.update({"private/collector.json", "data/gateway/codexmanager.db"})
     if "dashboard" in selected:
-        required.add("private/auth.json")
+        required.update({"private/auth.json", "private/collector.json"})
     for relative in sorted(required):
         path = checked_path(root / "deploy", relative)
         is_file = relative.endswith((".json", ".db"))

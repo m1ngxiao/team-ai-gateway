@@ -517,7 +517,7 @@ pub(in super::super) fn execute_candidate_sequence(
         .as_deref()
         .or(model_for_log)
         .unwrap_or("unknown");
-    let generation_scope = super::super::generation_budget::enter(
+    let generation_scope = super::super::generation_budget::enter_with_max_backups(
         dynamic_enabled,
         dynamic_policy
             .as_ref()
@@ -526,6 +526,7 @@ pub(in super::super) fn execute_candidate_sequence(
         effective_model,
         trace_id,
         request_deadline,
+        overload_budget.max_backups(),
     );
     let mut reserved_backup = None;
     let ordered_account_ids = candidates
@@ -1143,7 +1144,7 @@ pub(in super::super) fn execute_candidate_sequence(
                                     &mut last_attempt_url,
                                     &mut last_attempt_error,
                                 );
-                                log::warn!("event=gateway_overload_failover trace_id={} account_id={} retry=1 max_retries=1 selection=dynamic code=server_is_overloaded", trace_id, account.id);
+                                log::warn!("event=gateway_overload_failover trace_id={} account_id={} retry={} max_retries={} selection=dynamic code=server_is_overloaded", trace_id, account.id, overload_budget.backups_used(), overload_budget.max_backups());
                                 continue;
                             }
                             resp = response;

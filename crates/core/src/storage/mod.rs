@@ -1314,6 +1314,7 @@ pub struct ApiKeyListSummary {
     pub static_headers_json: Option<String>,
     pub status: String,
     pub quota_limit_tokens: Option<i64>,
+    pub weekly_limit_cents: Option<i64>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
 }
@@ -2417,6 +2418,12 @@ impl Storage {
             "142_observability_billed_log_retention_compaction",
             |s| s.compact_observability_storage_for_existing_databases(),
         )?;
+        self.apply_sql_or_compat_migration(
+            "143_quota_policy_and_key_weekly_limits",
+            include_str!("../../migrations/143_quota_policy_and_key_weekly_limits.sql"),
+            |s| s.ensure_quota_policy_and_key_weekly_limit_schema(),
+        )?;
+        self.ensure_quota_policy_and_key_weekly_limit_schema()?;
         Ok(())
     }
 

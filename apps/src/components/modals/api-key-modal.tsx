@@ -178,6 +178,10 @@ export function ApiKeyModal({
   const [aggregateApiId, setAggregateApiId] = useState("");
   const [accountPlanFilter, setAccountPlanFilter] = useState("all");
   const [accountGroupFilter, setAccountGroupFilter] = useState("");
+  const [weeklyLimitMode, setWeeklyLimitMode] = useState<
+    "default" | "unlimited" | "custom"
+  >("default");
+  const [weeklyLimitUsdValue, setWeeklyLimitUsdValue] = useState("");
   const [quotaLimitValue, setQuotaLimitValue] = useState("");
   const [quotaLimitUnit, setQuotaLimitUnit] = useState<QuotaLimitUnit>("k");
   const [upstreamBaseUrl, setUpstreamBaseUrl] = useState("");
@@ -369,6 +373,8 @@ export function ApiKeyModal({
       setAggregateApiId("");
       setAccountPlanFilter("all");
       setAccountGroupFilter("");
+      setWeeklyLimitMode("default");
+      setWeeklyLimitUsdValue("");
       setQuotaLimitValue("");
       setQuotaLimitUnit("k");
       setUpstreamBaseUrl("");
@@ -390,6 +396,23 @@ export function ApiKeyModal({
     setAggregateApiId(apiKey.aggregateApiId || "");
     setAccountPlanFilter(apiKey.accountPlanFilter || "all");
     setAccountGroupFilter(apiKey.accountGroupFilter || "");
+    if (
+      typeof apiKey.weeklyLimitCents === "number" &&
+      Number.isFinite(apiKey.weeklyLimitCents)
+    ) {
+      if (apiKey.weeklyLimitCents <= 0) {
+        setWeeklyLimitMode("unlimited");
+        setWeeklyLimitUsdValue("");
+      } else {
+        setWeeklyLimitMode("custom");
+        setWeeklyLimitUsdValue(
+          String(Number((apiKey.weeklyLimitCents / 100).toFixed(2))),
+        );
+      }
+    } else {
+      setWeeklyLimitMode("default");
+      setWeeklyLimitUsdValue("");
+    }
     const resolvedQuotaUnit = resolveQuotaLimitUnit(apiKey.quotaLimitTokens);
     setQuotaLimitUnit(resolvedQuotaUnit);
     setQuotaLimitValue(
@@ -492,6 +515,20 @@ export function ApiKeyModal({
       ) {
         throw new Error(t(claudeUsesAggregate ? "绑定模型没有可用的 Claude API 路由" : "绑定模型没有可用的 Claude 账号路由"));
       }
+      let resolvedWeeklyLimitCents: number | null = null;
+      if (isAdminMode) {
+        if (weeklyLimitMode === "unlimited") {
+          resolvedWeeklyLimitCents = 0;
+        } else if (weeklyLimitMode === "custom") {
+          const parsedUsd = Number(weeklyLimitUsdValue.trim());
+          if (!Number.isFinite(parsedUsd) || parsedUsd <= 0) {
+            throw new Error(t("自定义周上限必须是大于 0 的美元金额"));
+          }
+          resolvedWeeklyLimitCents = Math.max(1, Math.round(parsedUsd * 100));
+        } else {
+          resolvedWeeklyLimitCents = null;
+        }
+      }
       const params = {
         name: name || null,
         ...(!memberClaudeModelIsReadOnly
@@ -522,6 +559,7 @@ export function ApiKeyModal({
                 usesAccountPlanFilter && accountGroupFilter.trim()
                   ? accountGroupFilter.trim()
                   : null,
+              weeklyLimitCents: resolvedWeeklyLimitCents,
             }
           : {}),
         quotaLimitTokens: quotaLimitTokenPreview,
@@ -897,6 +935,62 @@ export function ApiKeyModal({
                 : t("未开启额度分发时可先不分配，开启后再补齐归属。")}
             </p>
           </div>
+          ) : null}
+
+          {isAdminMode ? (
+            <div className="grid gap-2">
+              <Label>{t("滚动 7 天周限额 (USD)")}</Label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_160px]">
+                <Select
+                  value={weeklyLimitMode}
+                  onValueChange={(value) => {
+                    if (value === "default" || value === "unlimited" || value === "custom") {
+                      setWeeklyLimitMode(value);
+                    }
+                  }}
+                  disabled={!isServiceReady}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {(value) =>
+                        value === "unlimited"
+                          ? t("无限制（免除 7 天周限额）")
+                          : value === "custom"
+                            ? t("自定义周上限 (USD)")
+                            : t("跟随全局默认")
+                      }
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent align="start">
+                    <SelectGroup>
+                      <SelectItem value="default">{t("跟随全局默认")}</SelectItem>
+                      <SelectItem value="unlimited">{t("无限制（免除 7 天周限额）")}</SelectItem>
+                      <SelectItem value="custom">{t("自定义周上限 (USD)")}</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                {weeklyLimitMode === "custom" ? (
+                  <Input
+                    id="weeklyLimitUsd"
+                    inputMode="decimal"
+                    min={0}
+                    placeholder={t("例如：480")}
+                    value={weeklyLimitUsdValue}
+                    disabled={!isServiceReady}
+                    onChange={(e) =>
+                      setWeeklyLimitUsdValue(sanitizeQuotaLimitValue(e.target.value))
+                    }
+                  />
+                ) : null}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {weeklyLimitMode === "unlimited"
+                  ? t("设为无限制后，网关与看板将免除该 Key 的滚动 7 天美元周限额，仅保留下方可选的总 Token 上限。")
+                  : weeklyLimitMode === "custom"
+                    ? t("覆盖全局默认滚动 7 天周上限，同步生效于网关鉴权、/v1/usage 与只读看板。")
+                    : t("默认沿用网关全局滚动 7 天美元周上限（通常为 $480.00，环境变量设为 0 时全局不限）。")}
+              </p>
+            </div>
           ) : null}
 
           <div className="grid gap-2">

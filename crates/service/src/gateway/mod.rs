@@ -533,6 +533,7 @@ use route_quality::record_route_quality;
 pub(crate) use runtime_config::invalidate_account_proxy_client_cache as invalidate_account_proxy_cache;
 pub(crate) use runtime_config::upstream_client;
 pub(crate) use runtime_config::{account_max_inflight_limit, set_account_max_inflight_limit};
+pub(crate) use upstream::proxy::key_max_concurrency;
 pub(crate) use runtime_config::{
     account_test_proxy_url_for_account, build_account_test_client_with_timeouts,
     current_codex_image_main_model,

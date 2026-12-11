@@ -313,3 +313,106 @@ def test_proxy_disabled_and_empty_override(sample):
 def test_output_cannot_overwrite_source(sample, suffix):
     with pytest.raises(ValueError):
         validate_output_path(str(sample["db"])+suffix, sample["db"])
+
+
+def test_force_enabled_account_public_policy_and_per_key_unlimited(sample):
+    with sqlite3.connect(sample["db"]) as db:
+        db.execute("UPDATE accounts SET status = 'force_enabled' WHERE id = 'internal-account'")
+        db.execute(
+            "CREATE TABLE key_quota_state("
+            "key_id TEXT PRIMARY KEY, epoch_at INTEGER NOT NULL DEFAULT 0, "
+            "weekly_limit_cents INTEGER, updated_at INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execute(
+            "INSERT INTO key_quota_state(key_id, epoch_at, weekly_limit_cents, updated_at) "
+            "VALUES('internal-key-a', 0, 0, ?), ('internal-key-b', 0, 12000, ?)",
+            (sample["now"], sample["now"]),
+        )
+        db.execute(
+            "CREATE TABLE gateway_public_policy("
+            "singleton_id INTEGER PRIMARY KEY, key_weekly_limit_cents INTEGER NOT NULL, "
+            "key_max_concurrency INTEGER NOT NULL, account_max_inflight INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO gateway_public_policy VALUES(1, 48000, 4, 0, ?)",
+            (sample["now"],),
+        )
+        db.execute("CREATE TABLE app_settings(key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("INSERT INTO app_settings VALUES('web.auth.password_hash', ?)", (sample["canary"],))
+
+    snap = collect(sample["config"], sample["now"])
+    acct = snap["accounts"][0]
+    assert acct["status"] == "enabled"
+    assert acct["force_enabled"] is True
+    assert snap["policy"] == {
+        "key_weekly_limit_cents": 48000,
+        "key_max_concurrency": 4,
+        "account_max_inflight": 0,
+    }
+    by_label = {k["label"]: k for k in snap["keys"]}
+    key_a = by_label["测试 A / Codex CLI"]
+    key_b = by_label["测试 B（Claude Code）"]
+    assert key_a["weekly_limit_cents"] == 0
+    assert key_a["weekly_unlimited"] is True
+    assert key_a["weekly_remaining_cents"] == 0
+    assert key_b["weekly_limit_cents"] == 12000
+    assert key_b["weekly_unlimited"] is False
+    assert key_b["weekly_remaining_cents"] == 12000
+    assert sample["canary"] not in json.dumps(snap)
+
+    with source_connection(sample["db"]) as ro:
+        with pytest.raises(sqlite3.DatabaseError):
+            ro.execute("SELECT value FROM app_settings").fetchall()
+
+
+def test_model_weather_recovers_after_one_hour_clean_traffic(sample):
+    test_now = sample["day"] + 12 * 3600
+    with sqlite3.connect(sample["db"]) as db:
+        db.execute("ALTER TABLE request_logs ADD COLUMN key_id TEXT")
+        db.execute("ALTER TABLE request_logs ADD COLUMN account_id TEXT")
+        db.execute("ALTER TABLE request_logs ADD COLUMN model TEXT")
+        db.execute("DELETE FROM request_logs")
+        for idx in range(8):
+            db.execute(
+                "INSERT INTO request_logs(id,error,upstream_url,status_code,duration_ms,first_response_ms,created_at,key_id,account_id,model) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (300 + idx, "code=server_is_overloaded", sample["canary"], 502, 500, None, test_now - 7200 + idx, "internal-key-a", "internal-account", "gpt-6-astra"),
+            )
+        for idx in range(5):
+            db.execute(
+                "INSERT INTO request_logs(id,error,upstream_url,status_code,duration_ms,first_response_ms,created_at,key_id,account_id,model) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (400 + idx, None, sample["canary"], 200, 1200, 300, test_now - 600 + idx, "internal-key-a", "internal-account", "gpt-6-astra"),
+            )
+    snap = collect(sample["config"], test_now)
+    astra = next(w for w in snap["model_weather"] if w["model"] == "gpt-6-astra")
+    assert astra["today_overload_count"] == 8
+    assert astra["status"] == "smooth"
+
+
+def test_account_weekly_cents_respects_secondary_weekly_reset(sample):
+    test_now = sample["day"] + 12 * 3600
+    weekly_reset = test_now + 5 * 86400  # current 7d cycle started test_now - 2d
+    with sqlite3.connect(sample["db"]) as db:
+        db.execute("ALTER TABLE request_token_stats ADD COLUMN account_id TEXT")
+        db.execute("DELETE FROM request_token_stats")
+        db.execute(
+            "UPDATE usage_snapshots SET window_minutes = 300, resets_at = ?, "
+            "secondary_used_percent = 12, secondary_window_minutes = 10080, secondary_resets_at = ? WHERE id = 1",
+            (test_now + 3600, weekly_reset),
+        )
+        db.execute(
+            "INSERT INTO request_token_stats(request_log_id,key_id,account_id,model,usage_included,created_at,input_tokens,cached_input_tokens,output_tokens,total_tokens,estimated_cost_usd) "
+            "VALUES(10,'internal-key-a','internal-account','gpt-6-astra',1,?,100,0,50,150,10.00)",
+            (test_now - 4 * 86400,),
+        )
+        db.execute(
+            "INSERT INTO request_token_stats(request_log_id,key_id,account_id,model,usage_included,created_at,input_tokens,cached_input_tokens,output_tokens,total_tokens,estimated_cost_usd) "
+            "VALUES(11,'internal-key-a','internal-account','gpt-6-astra',1,?,100,0,50,150,2.50)",
+            (test_now - 3600,),
+        )
+    snap = collect(sample["config"], test_now)
+    acct = snap["accounts"][0]
+    assert acct["weekly_reset_at"] == weekly_reset
+    assert acct["weekly_used_cents"] == 250

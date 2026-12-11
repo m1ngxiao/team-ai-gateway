@@ -27,11 +27,12 @@ MAX_BODY = 2048
 MAX_SNAPSHOT = 4 * 1024 * 1024
 MAX_SPEED_BODY = 8192
 ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
-DEFAULT_SPEEDTEST_URL = "http://10.10.2.10:48760/v1/responses"
-DEFAULT_GATEWAY_RPC_URL = "http://10.10.2.10:48760/rpc"
+DEFAULT_SPEEDTEST_URL = "http://gateway:48760/v1/responses"
+DEFAULT_GATEWAY_RPC_URL = "http://gateway:48760/rpc"
+DEFAULT_GATEWAY_METRICS_URL = "http://gateway:48760/metrics"
 DEFAULT_RPC_TOKEN_FILE = "/run/gateway/rpc-token"
 DEFAULT_QUOTA_RESET_PASSWORD = ""
-GATEWAY_METRICS_URL = os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", "http://10.10.2.10:48760/metrics")
+GATEWAY_METRICS_URL = os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", DEFAULT_GATEWAY_METRICS_URL)
 _ACCOUNT_INFLIGHT_RE = re.compile(r'^codexmanager_gateway_account_inflight\{account_id="([^"]+)"\}\s+(\d+)')
 
 
@@ -66,8 +67,9 @@ class SnapshotCache:
 class LiveInflightCache:
     """Coalesce concurrent viewer polls into one gateway metrics scrape."""
 
-    def __init__(self, id_secret):
+    def __init__(self, id_secret, metrics_url: str | None = None):
         self.id_secret = id_secret
+        self.metrics_url = metrics_url
         self.lock = threading.Lock()
         self.until = 0.0
         self.value = None
@@ -75,7 +77,7 @@ class LiveInflightCache:
     def read(self):
         with self.lock:
             if time.monotonic() >= self.until:
-                self.value = collect_live_inflight(self.id_secret)
+                self.value = collect_live_inflight(self.id_secret, metrics_url=self.metrics_url)
                 self.until = time.monotonic() + 2
             return self.value
 
@@ -85,9 +87,10 @@ def _public_account_id(raw_id, secret):
     return f"acct-{digest[:12]}"
 
 
-def collect_live_inflight(id_secret=None):
+def collect_live_inflight(id_secret=None, metrics_url: str | None = None):
+    target_url = metrics_url or os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", GATEWAY_METRICS_URL)
     try:
-        with urlrequest.urlopen(GATEWAY_METRICS_URL, timeout=1.5) as response:
+        with urlrequest.urlopen(target_url, timeout=1.5) as response:
             text = response.read(1_000_000).decode("utf-8", "replace")
     except Exception:
         return {"accounts": {}, "total": 0, "available": False, "at": int(time.time())}
@@ -263,6 +266,7 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
     origins = config.get("origins", [])
     speedtest_url = os.environ.get("DASHBOARD_SPEEDTEST_URL", DEFAULT_SPEEDTEST_URL)
     gateway_rpc_url = os.environ.get("DASHBOARD_GATEWAY_RPC_URL", DEFAULT_GATEWAY_RPC_URL)
+    gateway_metrics_url = os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", GATEWAY_METRICS_URL)
     rpc_token_file = Path(os.environ.get("DASHBOARD_RPC_TOKEN_FILE", DEFAULT_RPC_TOKEN_FILE))
     quota_reset_password = os.environ.get("DASHBOARD_QUOTA_RESET_PASSWORD", DEFAULT_QUOTA_RESET_PASSWORD)
     parsed_speedtest = urlsplit(speedtest_url)
@@ -299,7 +303,7 @@ def create_app(config_path: Path | None = None, snapshot_path: Path | None = Non
     auth = Authentication(config["username"], config["salt"], config["password_hash"],
                           session_path=Path(session_db) if session_db else None)
     snapshots = SnapshotCache(snapshot_path)
-    live_inflight = LiveInflightCache(id_secret)
+    live_inflight = LiveInflightCache(id_secret, metrics_url=gateway_metrics_url)
     assets = {filename: hashlib.sha256((STATIC / filename).read_bytes()).hexdigest()[:16]
               for filename in ("app.css", "app.js")}
     index_html = (STATIC / "index.html").read_text(encoding="utf-8")

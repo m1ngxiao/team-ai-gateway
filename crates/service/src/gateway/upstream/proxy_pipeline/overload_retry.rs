@@ -44,6 +44,14 @@ impl OverloadRetryBudget {
         self.backups = self.backups.saturating_add(1).min(self.max_backups);
     }
 
+    pub(super) fn backups_used(&self) -> usize {
+        self.backups
+    }
+
+    pub(super) fn max_backups(&self) -> usize {
+        self.max_backups
+    }
+
     pub(super) fn max_attempts(&self) -> usize {
         self.max_backups.saturating_add(1)
     }

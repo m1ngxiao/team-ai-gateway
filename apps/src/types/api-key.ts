@@ -15,6 +15,7 @@ export interface ApiKey {
   accountGroupFilter: string | null;
   aggregateApiUrl: string | null;
   quotaLimitTokens: number | null;
+  weeklyLimitCents?: number | null;
   protocol: string;
   clientType: string;
   authScheme: string;

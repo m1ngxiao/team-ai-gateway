@@ -575,3 +575,60 @@ test("member_policy errors are excluded from nav badge, net rate KPI, and overvi
   assert.match(digestText, /另有个人额度\/客户端配置拦截 3 次/);
   assert.ok(!digestText.includes("触发单 Key 并发保护上限"));
 });
+
+test("unlimited key, force_enabled account, and unlimited account_max_inflight policy render accurately", () => {
+  const { context, elements } = setup();
+  const customFixture = structuredClone(fixture);
+  customFixture.policy = {
+    key_weekly_limit_cents: 48000,
+    key_max_concurrency: 4,
+    account_max_inflight: 0,
+  };
+  customFixture.accounts[0].force_enabled = true;
+  customFixture.keys.push({
+    id: "key-cccccccccccc",
+    label: "无限制成员",
+    group_name: "HPC+AI（大一统）",
+    status: "enabled",
+    last_used_at: Math.floor(Date.now() / 1000) - 60,
+    usage: { today: usage(1000), week: usage(5000), recorded: usage(9000) },
+    weekly_used_cents: 12345,
+    weekly_limit_cents: 0,
+    weekly_remaining_cents: 0,
+    weekly_unlimited: true,
+    next_release_at: null,
+    next_release_cents: 0,
+  });
+
+  vm.runInContext(
+    `applySnapshotResponse({ data: ${JSON.stringify(customFixture)}, stale: false, age_seconds: 2 });` +
+    `liveState = { available: true, total: 7, accounts: { "acct-aaaaaaaaaaaa": 7 } }; updateLiveUI();`,
+    context
+  );
+
+  assert.match(elements.get("topbar-policy-ribbon").textContent, /4并发排队/);
+  assert.match(elements.get("topbar-policy-ribbon").textContent, /单号并发不限/);
+  assert.match(elements.get("live-summary").textContent, /7 路 \(不限\)/);
+
+  const poolText = elements.get("pool-cabin-body").textContent;
+  assert.match(poolText, /突破限额/);
+  assert.match(poolText, /不限制/);
+  assert.match(poolText, /7 路 \(不限\)/);
+
+  vm.runInContext('selectMember("key-cccccccccccc");', context);
+  const personalText = elements.get("personal-cabin-body").textContent;
+  assert.match(personalText, /无限制/);
+  assert.match(personalText, /不限额/);
+  assert.match(personalText, /\$123\.45/);
+  assert.doesNotMatch(personalText, /\$480\.00/);
+
+  vm.runInContext("renderKeysView();", context);
+  assert.match(elements.get("keys-summary-strip").textContent, /其中 1 个不限额/);
+  assert.match(elements.get("keys-summary-strip").textContent, /0 人/);
+  assert.match(elements.get("keys-table-body").textContent, /无限制/);
+
+  vm.runInContext("renderAccountsView();", context);
+  const accountsText = elements.get("accounts-card-grid").textContent;
+  assert.match(accountsText, /突破限额/);
+  assert.match(accountsText, /7 路 \(不限\)/);
+});

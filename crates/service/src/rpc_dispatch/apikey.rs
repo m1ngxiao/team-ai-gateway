@@ -158,6 +158,17 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
                 None
             };
             let quota_limit_tokens = super::i64_param(req, "quotaLimitTokens");
+            let has_weekly_limit_cents = actor.is_admin()
+                && req
+                    .params
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| m.contains_key("weeklyLimitCents"));
+            let weekly_limit_cents = if has_weekly_limit_cents {
+                super::i64_param(req, "weeklyLimitCents")
+            } else {
+                None
+            };
             let custom_key = super::string_param(req, "customKey");
             let created = apikey_create::create_api_key(
                 name,
@@ -176,6 +187,16 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
                 custom_key,
             )
             .and_then(|result| {
+                if has_weekly_limit_cents {
+                    let storage = crate::storage_helpers::open_storage()
+                        .ok_or_else(|| "storage unavailable".to_string())?;
+                    if let Err(err) =
+                        storage.set_key_weekly_limit_cents(&result.id, weekly_limit_cents)
+                    {
+                        let _ = apikey_delete::delete_api_key(&result.id);
+                        return Err(format!("persist api key weekly limit failed: {err}"));
+                    }
+                }
                 if actor.is_admin() {
                     return Ok(result);
                 }
@@ -337,6 +358,13 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
             let account_group_filter = super::string_param(req, "accountGroupFilter");
             let has_quota_limit_tokens =
                 params.is_some_and(|params| params.contains_key("quotaLimitTokens"));
+            let has_weekly_limit_cents = actor.is_admin()
+                && params.is_some_and(|params| params.contains_key("weeklyLimitCents"));
+            let weekly_limit_cents = if has_weekly_limit_cents {
+                super::i64_param(req, "weeklyLimitCents")
+            } else {
+                None
+            };
             let update_model_config = params.is_some_and(|params| {
                 params.contains_key("modelSlug")
                     || params.contains_key("reasoningEffort")
@@ -409,7 +437,15 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
                     update_account_group_filter,
                     has_quota_limit_tokens,
                     quota_limit_tokens,
-                )
+                )?;
+                if has_weekly_limit_cents {
+                    let storage = crate::storage_helpers::open_storage()
+                        .ok_or_else(|| "storage unavailable".to_string())?;
+                    storage
+                        .set_key_weekly_limit_cents(key_id, weekly_limit_cents)
+                        .map_err(|err| format!("persist api key weekly limit failed: {err}"))?;
+                }
+                Ok(())
             }))
         }
         "apikey/delete" => {

@@ -8,12 +8,12 @@ pub const SECONDS_PER_WEEK: i64 = 7 * 24 * SECONDS_PER_HOUR;
 /// Default per-key rolling weekly budget: $480.00.
 pub const DEFAULT_KEY_WEEKLY_LIMIT_CENTS: i64 = 48_000;
 
-/// Resolve the active per-key rolling weekly budget in cents (override via CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS).
+/// Resolve the active per-key rolling weekly budget in cents (override via CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS; 0 = unlimited).
 pub fn key_weekly_limit_cents() -> i64 {
     std::env::var("CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS")
         .ok()
         .and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|&value| value > 0)
+        .filter(|&value| value >= 0)
         .unwrap_or(DEFAULT_KEY_WEEKLY_LIMIT_CENTS)
 }
 /// Default per-account weekly budget: $1,200.00.
@@ -30,6 +30,7 @@ pub struct KeyRollingUsageSummary {
 pub struct KeyQuotaState {
     pub key_id: String,
     pub epoch_at: i64,
+    pub weekly_limit_cents: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -62,6 +63,7 @@ fn key_quota_state_from_row(row: &rusqlite::Row<'_>) -> Result<KeyQuotaState> {
         epoch_at: row.get(1)?,
         created_at: row.get(2)?,
         updated_at: row.get(3)?,
+        weekly_limit_cents: row.get(4)?,
     })
 }
 
@@ -103,16 +105,98 @@ impl Storage {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
+    pub(super) fn ensure_quota_policy_and_key_weekly_limit_schema(&self) -> Result<()> {
+        self.ensure_column("key_quota_state", "weekly_limit_cents", "INTEGER")?;
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS gateway_public_policy (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                key_weekly_limit_cents INTEGER NOT NULL,
+                key_max_concurrency INTEGER NOT NULL,
+                account_max_inflight INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn get_key_quota_state(&self, key_id: &str) -> Result<Option<KeyQuotaState>> {
         self.conn
             .query_row(
-                "SELECT key_id, epoch_at, created_at, updated_at
+                "SELECT key_id, epoch_at, created_at, updated_at, weekly_limit_cents
                  FROM key_quota_state
                  WHERE key_id = ?1",
                 params![key_id],
                 key_quota_state_from_row,
             )
             .optional()
+    }
+
+    /// Set a per-key rolling weekly USD budget override in cents.
+    /// `None` clears the override (inherits global `key_weekly_limit_cents()`),
+    /// `Some(0)` disables the weekly USD cap for this key (unlimited),
+    /// and `Some(v)` with `v > 0` enforces a custom weekly USD cap.
+    pub fn set_key_weekly_limit_cents(
+        &self,
+        key_id: &str,
+        weekly_limit_cents: Option<i64>,
+    ) -> Result<()> {
+        let normalized = weekly_limit_cents.map(|value| if value <= 0 { 0 } else { value });
+        let now = now_ts();
+        self.conn.execute(
+            "INSERT INTO key_quota_state (key_id, epoch_at, weekly_limit_cents, created_at, updated_at)
+             VALUES (?1, 0, ?2, ?3, ?3)
+             ON CONFLICT(key_id) DO UPDATE SET
+                weekly_limit_cents = excluded.weekly_limit_cents,
+                updated_at = excluded.updated_at",
+            params![key_id, normalized, now],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve effective rolling weekly limit for a key (`0` means unlimited).
+    pub fn effective_key_weekly_limit_cents(&self, key_id: &str) -> Result<i64> {
+        let override_cents: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT weekly_limit_cents FROM key_quota_state WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(cents)) = override_cents {
+            if cents >= 0 {
+                return Ok(cents);
+            }
+        }
+        Ok(key_weekly_limit_cents())
+    }
+
+    /// Persist safe numeric gateway policy scalars for credential-free readers (e.g., dashboard collector).
+    pub fn upsert_gateway_public_policy(
+        &self,
+        key_weekly_limit_cents: i64,
+        key_max_concurrency: i64,
+        account_max_inflight: i64,
+    ) -> Result<()> {
+        let now = now_ts();
+        self.conn.execute(
+            "INSERT INTO gateway_public_policy (
+                singleton_id, key_weekly_limit_cents, key_max_concurrency, account_max_inflight, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+                key_weekly_limit_cents = excluded.key_weekly_limit_cents,
+                key_max_concurrency = excluded.key_max_concurrency,
+                account_max_inflight = excluded.account_max_inflight,
+                updated_at = excluded.updated_at",
+            params![
+                key_weekly_limit_cents.max(0),
+                key_max_concurrency.max(1),
+                account_max_inflight.max(0),
+                now
+            ],
+        )?;
+        Ok(())
     }
 
     /// Advance a key's quota epoch. Usage before `epoch_at` no longer counts.
@@ -315,11 +399,17 @@ impl Storage {
     pub fn latest_account_weekly_reset_at(&self, account_id: &str) -> Result<Option<i64>> {
         self.conn
             .query_row(
-                "SELECT resets_at
+                "SELECT CASE
+                            WHEN window_minutes >= 10080 AND resets_at IS NOT NULL THEN resets_at
+                            WHEN secondary_window_minutes >= 10080 AND secondary_resets_at IS NOT NULL THEN secondary_resets_at
+                            ELSE NULL
+                        END AS weekly_reset_at
                  FROM usage_snapshots
                  WHERE account_id = ?1
-                   AND window_minutes >= 10080
-                   AND resets_at IS NOT NULL
+                   AND (
+                       (window_minutes >= 10080 AND resets_at IS NOT NULL)
+                       OR (secondary_window_minutes >= 10080 AND secondary_resets_at IS NOT NULL)
+                   )
                  ORDER BY captured_at DESC, id DESC
                  LIMIT 1",
                 params![account_id],
@@ -338,7 +428,7 @@ impl Storage {
             })
             .unwrap_or_else(|| now.saturating_sub(SECONDS_PER_WEEK));
         self.conn.query_row(
-            "SELECT COALESCE(SUM(CAST(ROUND(estimated_cost_usd * 100.0) AS INTEGER)), 0)
+            "SELECT CAST(ROUND(COALESCE(SUM(estimated_cost_usd), 0) * 100.0) AS INTEGER)
              FROM request_token_stats
              WHERE account_id = ?1 AND created_at >= ?2 AND usage_included = 1",
             params![account_id, since],
@@ -1043,6 +1133,127 @@ mod tests {
             )
             .expect("count key_quota_state rows after stress");
         assert_eq!(quota_state_rows, 0);
+    }
+
+    #[test]
+    fn key_weekly_limit_override_and_epoch_reset_preservation() {
+        let storage = open_storage();
+        let now = 1_700_000_000_i64;
+        storage
+            .insert_api_key(&ApiKey {
+                id: "key-unlim".to_string(),
+                name: Some("Unlimited".to_string()),
+                model_slug: None,
+                reasoning_effort: None,
+                service_tier: None,
+                rotation_strategy: "account_rotation".to_string(),
+                upstream_provider: UpstreamProvider::Openai,
+                aggregate_api_id: None,
+                account_plan_filter: None,
+                aggregate_api_url: None,
+                client_type: "codex".to_string(),
+                protocol_type: "openai_compat".to_string(),
+                auth_scheme: "authorization_bearer".to_string(),
+                upstream_base_url: None,
+                static_headers_json: None,
+                key_hash: "hash-unlim".to_string(),
+                status: "active".to_string(),
+                created_at: now,
+                last_used_at: None,
+            })
+            .expect("insert key");
+
+        // Default inherits global limit
+        assert_eq!(
+            storage.effective_key_weekly_limit_cents("key-unlim").unwrap(),
+            key_weekly_limit_cents()
+        );
+
+        // Set explicit unlimited (0)
+        storage.set_key_weekly_limit_cents("key-unlim", Some(0)).unwrap();
+        assert_eq!(storage.effective_key_weekly_limit_cents("key-unlim").unwrap(), 0);
+
+        // Global epoch reset must preserve weekly_limit_cents override
+        storage.reset_all_key_quota_epochs(now + 10).unwrap();
+        let state = storage.get_key_quota_state("key-unlim").unwrap().unwrap();
+        assert_eq!(state.epoch_at, now + 10);
+        assert_eq!(state.weekly_limit_cents, Some(0));
+
+        // Summary list exposes weekly_limit_cents
+        let summaries = storage.list_api_key_summaries().unwrap();
+        assert_eq!(summaries[0].weekly_limit_cents, Some(0));
+
+        // Custom limit > 0
+        storage.set_key_weekly_limit_cents("key-unlim", Some(12_500)).unwrap();
+        assert_eq!(storage.effective_key_weekly_limit_cents("key-unlim").unwrap(), 12_500);
+
+        // Clear override -> None -> inherits global
+        storage.set_key_weekly_limit_cents("key-unlim", None).unwrap();
+        assert_eq!(
+            storage.effective_key_weekly_limit_cents("key-unlim").unwrap(),
+            key_weekly_limit_cents()
+        );
+    }
+
+    #[test]
+    fn account_weekly_reset_uses_secondary_window_and_sums_subcent_costs() {
+        let storage = open_storage();
+        let now = 1_700_000_000_i64;
+        let reset_at = now + 3 * 86_400;
+        // 5h primary window (300m) + 7d secondary window (10080m)
+        storage
+            .insert_usage_snapshot(&UsageSnapshotRecord {
+                account_id: "acct-plus".to_string(),
+                used_percent: Some(15.0),
+                window_minutes: Some(300),
+                resets_at: Some(now + 3600),
+                secondary_used_percent: Some(20.0),
+                secondary_window_minutes: Some(10080),
+                secondary_resets_at: Some(reset_at),
+                credits_json: None,
+                captured_at: now,
+            })
+            .expect("insert snapshot");
+        assert_eq!(
+            storage.latest_account_weekly_reset_at("acct-plus").unwrap(),
+            Some(reset_at)
+        );
+
+        // 10 requests each costing $0.004 should sum to $0.04 (4 cents), not 0 cents
+        for i in 0..10_i64 {
+            storage
+                .insert_request_token_stat(&RequestTokenStat {
+                    request_log_id: 500 + i,
+                    key_id: Some("k".to_string()),
+                    account_id: Some("acct-plus".to_string()),
+                    model: Some("gpt-5".to_string()),
+                    input_tokens: Some(10),
+                    cached_input_tokens: Some(0),
+                    output_tokens: Some(10),
+                    total_tokens: Some(20),
+                    reasoning_output_tokens: Some(0),
+                    estimated_cost_usd: Some(0.004),
+                    created_at: now - 60 + i,
+                    ..RequestTokenStat::default()
+                })
+                .expect("insert token stat");
+        }
+        assert_eq!(
+            storage.account_usage_cents_rolling_7d("acct-plus", now).unwrap(),
+            4
+        );
+
+        // Public policy upsert
+        storage.upsert_gateway_public_policy(0, 4, 0).unwrap();
+        let row: (i64, i64, i64) = storage
+            .conn
+            .query_row(
+                "SELECT key_weekly_limit_cents, key_max_concurrency, account_max_inflight FROM gateway_public_policy WHERE singleton_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (0, 4, 0));
     }
 
 }

@@ -888,7 +888,7 @@ export default function ApiKeysPage() {
                               {quotaLimitTokens === null
                                 ? `${t("已花费")} ${formatQuotaLimitUsd(
                                     usedCostUsd,
-                                  )} · ${t("不限额")}`
+                                  )} · ${t("不限总 Token")}`
                                 : isQuotaExhausted
                                   ? `${t("已达上限")} · ${formatQuotaLimitUsd(
                                       usedCostUsd,
@@ -898,6 +898,20 @@ export default function ApiKeysPage() {
                                     )} · ${formatQuotaLimitUsd(
                                       usedCostUsd,
                                     )} / ${formatQuotaLimitUsd(quotaLimitUsd)}`}
+                            </div>
+                            <div
+                              className={
+                                key.weeklyLimitCents === 0
+                                  ? "text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                                  : "text-[10px] font-normal text-muted-foreground"
+                              }
+                            >
+                              {key.weeklyLimitCents === 0
+                                ? t("7d 周额度：无限制")
+                                : typeof key.weeklyLimitCents === "number" &&
+                                    key.weeklyLimitCents > 0
+                                  ? `${t("7d 周上限")}：$${(key.weeklyLimitCents / 100).toFixed(2)}`
+                                  : t("7d 周上限：跟随默认")}
                             </div>
                           </div>
                         </div>

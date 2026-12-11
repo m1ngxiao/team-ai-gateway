@@ -168,6 +168,16 @@ fn run_case(
     account_count: usize,
 ) -> ResultCase {
     let _lock = test_env_guard();
+    run_case_locked(tag, path, body, responses, account_count)
+}
+
+fn run_case_locked(
+    tag: &str,
+    path: &str,
+    body: serde_json::Value,
+    responses: Vec<(u16, String, String)>,
+    account_count: usize,
+) -> ResultCase {
     let _dynamic = EnvGuard::set("CODEXMANAGER_DYNAMIC_OVERLOAD_ENABLED", "true");
     let dir = new_test_dir(&format!("codexmanager-overload-{tag}"));
     let db = dir.join("codexmanager.db");
@@ -1798,4 +1808,27 @@ fn plain_capacity_text_without_sse_framing_does_not_retry() {
         );
         assert!(!body.contains("synthetic backup ok"));
     }
+}
+
+
+#[test]
+fn aggressive_mode_can_failover_across_three_accounts_under_dynamic_pool() {
+    let _lock = test_env_guard();
+    let _aggressive = EnvGuard::set("CODEXMANAGER_DYNAMIC_OVERLOAD_AGGRESSIVE", "true");
+    let result = run_case_locked(
+        "aggressive-three-accounts",
+        "/v1/responses",
+        request("/v1/responses", true, false),
+        vec![sse(overload()), sse(overload()), sse(completed(false))],
+        3,
+    );
+    assert_eq!(result.status, 200, "{}", result.body);
+    assert_eq!(result.attempts.len(), 3, "expected 3 distinct accounts tried");
+    let unique_auths: std::collections::HashSet<_> = result
+        .attempts
+        .iter()
+        .filter_map(|a| a.headers.get("authorization"))
+        .collect();
+    assert_eq!(unique_auths.len(), 3, "each failover must switch to a fresh account");
+    assert!(result.body.contains("synthetic backup ok"), "{}", result.body);
 }

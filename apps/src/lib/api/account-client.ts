@@ -1056,6 +1056,9 @@ export const accountClient = {
         accountPlanFilter: params.accountPlanFilter || null,
         accountGroupFilter: params.accountGroupFilter || null,
         quotaLimitTokens: params.quotaLimitTokens ?? null,
+        ...("weeklyLimitCents" in params
+          ? { weeklyLimitCents: params.weeklyLimitCents ?? null }
+          : {}),
         customKey: params.customKey || null,
         ...(addr === undefined ? {} : { addr: addr || null }),
       })

@@ -1483,13 +1483,23 @@ pub(crate) fn read_weekly_quota_overview_with_storage(
         let used = storage
             .key_usage_cents_rolling_7d(key.id.as_str(), now)
             .map_err(|err| format!("key usage failed for {}: {err}", key.id))?;
+        let override_limit = storage
+            .get_key_quota_state(key.id.as_str())
+            .map_err(|err| format!("key quota state failed for {}: {err}", key.id))?
+            .and_then(|state| state.weekly_limit_cents);
+        let effective_limit = override_limit
+            .filter(|&value| value >= 0)
+            .unwrap_or(key_limit);
+        let unlimited = effective_limit <= 0;
         key_items.push(json!({
             "keyId": key.id,
             "name": key.name,
             "status": key.status,
             "usedCents": used,
-            "limitCents": key_limit,
-            "remainingCents": (key_limit - used).max(0),
+            "limitCents": effective_limit,
+            "weeklyLimitOverrideCents": override_limit,
+            "unlimited": unlimited,
+            "remainingCents": if unlimited { 0 } else { (effective_limit - used).max(0) },
         }));
     }
 
@@ -1504,10 +1514,12 @@ pub(crate) fn read_weekly_quota_overview_with_storage(
         let reset_at = storage
             .latest_account_weekly_reset_at(account.id.as_str())
             .map_err(|err| format!("account reset failed for {}: {err}", account.id))?;
+        let force_enabled = account.status.trim().eq_ignore_ascii_case("force_enabled");
         account_items.push(json!({
             "accountId": account.id,
             "label": account.label,
             "status": account.status,
+            "forceEnabled": force_enabled,
             "usedCents": used,
             "limitCents": account_limit,
             "remainingCents": (account_limit - used).max(0),
@@ -1556,6 +1568,37 @@ pub(crate) fn official_global_reset(confirmed_by: &str) -> Result<Value, String>
         )
         .map_err(|err| format!("record reset event failed: {err}"))?;
     Ok(json!({ "resetKeys": reset_keys, "occurredAt": now }))
+}
+
+pub(crate) fn set_key_weekly_limit(
+    key_id: &str,
+    weekly_limit_cents: Option<i64>,
+) -> Result<Value, String> {
+    let key_id = key_id.trim();
+    if key_id.is_empty() {
+        return Err("keyId is required".to_string());
+    }
+    let storage = open_storage().ok_or_else(|| "open storage failed".to_string())?;
+    if storage
+        .find_api_key_by_id(key_id)
+        .map_err(|err| format!("lookup api key failed: {err}"))?
+        .is_none()
+    {
+        return Err("api key not found".to_string());
+    }
+    storage
+        .set_key_weekly_limit_cents(key_id, weekly_limit_cents)
+        .map_err(|err| format!("set key weekly limit failed: {err}"))?;
+    let effective = storage
+        .effective_key_weekly_limit_cents(key_id)
+        .map_err(|err| format!("read key weekly limit failed: {err}"))?;
+    Ok(json!({
+        "ok": true,
+        "keyId": key_id,
+        "weeklyLimitCents": weekly_limit_cents.map(|v| v.max(0)),
+        "effectiveLimitCents": effective,
+        "unlimited": effective <= 0,
+    }))
 }
 
 #[cfg(test)]

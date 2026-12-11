@@ -326,7 +326,10 @@ pub(crate) fn build_key_quota_response_headers(storage: &Storage, key_id: &str) 
     let Ok(summary) = storage.key_rolling_7d_usage_summary(key_id, now) else {
         return Vec::new();
     };
-    build_quota_headers_from_summary(&summary, key_weekly_limit_cents(), now)
+    let limit_cents = storage
+        .effective_key_weekly_limit_cents(key_id)
+        .unwrap_or_else(|_| key_weekly_limit_cents());
+    build_quota_headers_from_summary(&summary, limit_cents, now)
 }
 
 pub(super) fn build_quota_headers_from_summary(
@@ -335,8 +338,13 @@ pub(super) fn build_quota_headers_from_summary(
     now: i64,
 ) -> Vec<Header> {
     let used_cents = summary.used_cents.max(0);
-    let remaining_cents = (limit_cents - used_cents).max(0);
-    let used_pct = if limit_cents > 0 {
+    let unlimited = limit_cents <= 0;
+    let remaining_cents = if unlimited {
+        0
+    } else {
+        (limit_cents - used_cents).max(0)
+    };
+    let used_pct = if !unlimited {
         ((used_cents as f64 / limit_cents as f64) * 100.0)
             .round()
             .clamp(0.0, 100.0) as i64
@@ -352,13 +360,35 @@ pub(super) fn build_quota_headers_from_summary(
         ("x-codex-primary-reset-at", reset_at.to_string()),
         (
             "x-codex-credits-has-credits",
-            if remaining_cents > 0 { "true" } else { "false" }.to_string(),
+            if unlimited || remaining_cents > 0 {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
         ),
-        ("x-codex-credits-unlimited", "false".to_string()),
+        (
+            "x-codex-credits-unlimited",
+            if unlimited { "true" } else { "false" }.to_string(),
+        ),
         ("x-codex-credits-balance", usd(remaining_cents)),
         ("x-team-key-used-usd", usd(used_cents)),
-        ("x-team-key-limit-usd", usd(limit_cents)),
-        ("x-team-key-remaining-usd", usd(remaining_cents)),
+        (
+            "x-team-key-limit-usd",
+            if unlimited {
+                "unlimited".to_string()
+            } else {
+                usd(limit_cents)
+            },
+        ),
+        (
+            "x-team-key-remaining-usd",
+            if unlimited {
+                "unlimited".to_string()
+            } else {
+                usd(remaining_cents)
+            },
+        ),
     ];
     if let Some(release_at) = summary.next_release_at {
         pairs.push(("x-team-key-next-release-at", release_at.to_string()));
@@ -467,9 +497,16 @@ pub(super) fn maybe_respond_local_usage(
         }
     };
 
-    let limit_cents = key_weekly_limit_cents();
+    let limit_cents = storage
+        .effective_key_weekly_limit_cents(key_id)
+        .unwrap_or_else(|_| key_weekly_limit_cents());
+    let unlimited = limit_cents <= 0;
     let used_cents = summary.used_cents.max(0);
-    let remaining_cents = (limit_cents - used_cents).max(0);
+    let remaining_cents = if unlimited {
+        0
+    } else {
+        (limit_cents - used_cents).max(0)
+    };
     let label = key.name.as_deref().unwrap_or("-");
     let quota_headers = build_quota_headers_from_summary(&summary, limit_cents, now);
     let zero_usage = super::request_log::RequestLogUsage::default();
@@ -572,12 +609,13 @@ pub(super) fn maybe_respond_local_usage(
             "status": key.status,
         },
         "window": "rolling_7d",
+        "unlimited": unlimited,
         "used_cents": used_cents,
         "limit_cents": limit_cents,
         "remaining_cents": remaining_cents,
         "used_usd": format!("{:.4}", used_cents as f64 / 100.0),
-        "limit_usd": format!("{:.2}", limit_cents as f64 / 100.0),
-        "remaining_usd": format!("{:.4}", remaining_cents as f64 / 100.0),
+        "limit_usd": if unlimited { "unlimited".to_string() } else { format!("{:.2}", limit_cents as f64 / 100.0) },
+        "remaining_usd": if unlimited { "unlimited".to_string() } else { format!("{:.4}", remaining_cents as f64 / 100.0) },
         "used_percent": (used_percent * 10.0).round() / 10.0,
         "remaining_percent": (remaining_percent * 10.0).round() / 10.0,
         "next_release_at": summary.next_release_at,
@@ -702,8 +740,10 @@ pub(crate) fn build_ws_local_usage_reply(
         .key_rolling_7d_usage_summary(key_id, now)
         .map_err(|err| (503, format!("read weekly usage failed: {err}")))?;
     let label = key.name.as_deref().unwrap_or("-");
-    let markdown =
-        format_chat_usage_markdown(label, &key.status, &summary, key_weekly_limit_cents(), now);
+    let limit_cents = storage
+        .effective_key_weekly_limit_cents(key_id)
+        .unwrap_or_else(|_| key_weekly_limit_cents());
+    let markdown = format_chat_usage_markdown(label, &key.status, &summary, limit_cents, now);
     let model_name = client_model.as_deref().unwrap_or("gpt-5");
     let events = render_openai_responses_stream_events(trace_id, model_name, markdown.as_str(), now)
         .into_iter()
@@ -1072,11 +1112,10 @@ fn render_usage_statusline(
     next_release_cents: Option<i64>,
     now: i64,
 ) -> String {
-    let remaining_pct = if limit_cents > 0 {
-        (remaining_cents.max(0) as f64 * 100.0 / limit_cents as f64).min(100.0)
-    } else {
-        100.0
-    };
+    if limit_cents <= 0 {
+        return format!("${} used · unlimited (rolling 7d)", usd(used_cents));
+    }
+    let remaining_pct = (remaining_cents.max(0) as f64 * 100.0 / limit_cents as f64).min(100.0);
     let base = format!(
         "${}/${} left ({:.1}%)",
         usd(remaining_cents),
@@ -1107,11 +1146,41 @@ fn render_usage_text(
     next_release_cents: Option<i64>,
     now: i64,
 ) -> String {
-    let percent = if limit_cents > 0 {
-        (used_cents.max(0) as f64 * 100.0 / limit_cents as f64).min(100.0)
-    } else {
-        0.0
-    };
+    if limit_cents <= 0 {
+        return format!(
+            concat!(
+                "\n",
+                "  GPT USAGE{}rolling 7d\n",
+                "  {}\n",
+                "  {:<12}{}\n",
+                "  {:<12}{}\n",
+                "\n",
+                "  UNLIMITED  remaining\n",
+                "  ${} used of UNLIMITED  |  no weekly cap\n",
+                "  {}\n",
+                "\n",
+                "  {:<12}{}\n",
+                "  {:<12}{}\n",
+                "\n",
+                "  {}\n",
+                "\n"
+            ),
+            " ".repeat(USAGE_RULE_WIDTH - 11 - 10),
+            "─".repeat(USAGE_RULE_WIDTH),
+            "MEMBER",
+            label,
+            "STATUS",
+            status.to_uppercase(),
+            usd(used_cents),
+            "░".repeat(USAGE_BAR_WIDTH),
+            "NEXT FREE",
+            "unlimited (no weekly limit)",
+            "WINDOW",
+            "rolling 7 days (exempt)",
+            "─".repeat(USAGE_RULE_WIDTH),
+        );
+    }
+    let percent = (used_cents.max(0) as f64 * 100.0 / limit_cents as f64).min(100.0);
     let filled =
         ((USAGE_BAR_WIDTH as f64 * percent / 100.0).round() as usize).min(USAGE_BAR_WIDTH);
     let bar = format!(
@@ -1510,5 +1579,32 @@ mod tests {
             detect_chat_usage_command("/v1/messages", "POST", Some(&forced_tool)),
             None
         );
+    }
+
+    #[test]
+    fn unlimited_key_renders_unlimited_headers_card_and_statusline() {
+        let now = 1_800_000_000;
+        let summary = KeyRollingUsageSummary {
+            used_cents: 60_000,
+            next_release_at: Some(now + 3600),
+            next_release_cents: Some(500),
+        };
+        let headers = build_quota_headers_from_summary(&summary, 0, now);
+        let map: std::collections::HashMap<String, String> = headers
+            .into_iter()
+            .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
+            .collect();
+        assert_eq!(map.get("x-codex-credits-unlimited").map(String::as_str), Some("true"));
+        assert_eq!(map.get("x-codex-credits-has-credits").map(String::as_str), Some("true"));
+        assert_eq!(map.get("x-team-key-limit-usd").map(String::as_str), Some("unlimited"));
+        assert_eq!(map.get("x-team-key-remaining-usd").map(String::as_str), Some("unlimited"));
+
+        let line = render_usage_statusline(60_000, 0, 0, summary.next_release_at, summary.next_release_cents, now);
+        assert!(line.contains("unlimited"), "unexpected statusline: {line}");
+        assert!(line.contains("$600.00"), "unexpected statusline: {line}");
+
+        let card = render_usage_text("VIP", "active", 60_000, 0, 0, summary.next_release_at, summary.next_release_cents, now);
+        assert!(card.contains("UNLIMITED"), "unexpected card: {card}");
+        assert!(card.contains("$600.00"), "unexpected card: {card}");
     }
 }

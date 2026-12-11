@@ -338,6 +338,8 @@ pub struct ApiKeySummary {
     pub account_group_filter: Option<String>,
     pub aggregate_api_url: Option<String>,
     pub quota_limit_tokens: Option<i64>,
+    #[serde(default)]
+    pub weekly_limit_cents: Option<i64>,
     pub client_type: String,
     pub protocol_type: String,
     pub auth_scheme: String,

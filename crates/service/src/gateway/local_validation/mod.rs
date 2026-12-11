@@ -54,6 +54,7 @@ pub(super) struct LocalValidationResult {
         Option<super::anthropic_safeguards::SafeguardsCapability>,
 }
 
+#[derive(Debug)]
 pub(super) struct LocalValidationError {
     pub(super) status_code: u16,
     pub(super) message: String,

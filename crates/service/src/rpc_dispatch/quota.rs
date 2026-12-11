@@ -86,6 +86,11 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let key_id = super::str_param(req, "keyId").unwrap_or("");
             super::value_or_error(read::reset_key_weekly_quota(key_id))
         }
+        "quota/setKeyWeeklyLimit" => {
+            let key_id = super::str_param(req, "keyId").unwrap_or("");
+            let weekly_limit_cents = super::i64_param(req, "weeklyLimitCents");
+            super::value_or_error(read::set_key_weekly_limit(key_id, weekly_limit_cents))
+        }
         "quota/officialGlobalReset" => {
             let confirmed_by = super::str_param(req, "confirmedBy").unwrap_or("admin");
             super::value_or_error(read::official_global_reset(confirmed_by))

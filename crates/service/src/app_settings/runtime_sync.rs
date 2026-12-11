@@ -324,4 +324,11 @@ pub fn sync_runtime_settings_from_storage() {
             }
         }
     }
+    if let Some(storage) = crate::storage_helpers::open_storage() {
+        let _ = storage.upsert_gateway_public_policy(
+            codexmanager_core::storage::key_weekly_limit_cents(),
+            gateway::key_max_concurrency() as i64,
+            gateway::account_max_inflight_limit() as i64,
+        );
+    }
 }

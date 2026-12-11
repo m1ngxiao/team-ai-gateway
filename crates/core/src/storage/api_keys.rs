@@ -52,13 +52,16 @@ const API_KEY_SUMMARY_SELECT_SQL: &str = "SELECT
     k.created_at,
     k.last_used_at,
     k.upstream_provider,
-    k.requires_route_review
+    k.requires_route_review,
+    kqs.weekly_limit_cents
  FROM api_keys k
  LEFT JOIN api_key_profiles p ON p.key_id = k.id
  LEFT JOIN aggregate_apis a ON a.id = k.aggregate_api_id
  LEFT JOIN api_key_quota_limits q
    ON q.key_id = k.id
-  AND q.quota_limit_tokens > 0";
+  AND q.quota_limit_tokens > 0
+ LEFT JOIN key_quota_state kqs
+   ON kqs.key_id = k.id";
 
 const API_KEY_QUOTA_SUMMARY_SELECT_SQL: &str = "SELECT
     k.id,
@@ -680,6 +683,8 @@ impl Storage {
         self.conn
             .execute(delete_api_key_quota_limit_by_key_sql(), [key_id])?;
         self.conn
+            .execute("DELETE FROM key_quota_state WHERE key_id = ?1", [key_id])?;
+        self.conn
             .execute(delete_api_key_secret_by_id_sql(), [key_id])?;
         self.conn.execute(delete_api_key_by_id_sql(), [key_id])?;
         Ok(())
@@ -1209,6 +1214,7 @@ fn map_api_key_summary_row(row: &Row<'_>) -> Result<ApiKeyListSummary> {
         static_headers_json: row.get(14)?,
         status: row.get(15)?,
         quota_limit_tokens: row.get(16)?,
+        weekly_limit_cents: row.get(21)?,
         created_at: row.get(17)?,
         last_used_at: row.get(18)?,
         upstream_provider: read_upstream_provider(row, 19)?,

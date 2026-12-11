@@ -35,7 +35,8 @@ def configuration(root):
                             ("/data", "data/dashboard", False)])
     collector.update(profiles=["dashboard"], network_mode="none", read_only=True)
     dashboard = service([48763], [("/data", "data/dashboard", True),
-                                ("/run/dashboard/auth.json", "private/auth.json", True)])
+                                ("/run/dashboard/auth.json", "private/auth.json", True),
+                                ("/run/dashboard/collector.json", "private/collector.json", True)])
     dashboard.update(profiles=["dashboard"], read_only=True,
                      build={"context": str(root / "services/dashboard")})
     return {"services": {"gateway": gateway, "collector": collector, "dashboard": dashboard}}

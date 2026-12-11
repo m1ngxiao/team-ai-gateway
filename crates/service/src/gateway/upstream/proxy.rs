@@ -535,7 +535,7 @@ fn record_concurrency_gate_rejection(
 
 const DEFAULT_KEY_MAX_CONCURRENCY: usize = 3;
 
-fn key_max_concurrency() -> usize {
+pub(crate) fn key_max_concurrency() -> usize {
     std::env::var("CODEXMANAGER_KEY_MAX_CONCURRENCY")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())

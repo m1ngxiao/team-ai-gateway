@@ -29,6 +29,7 @@ pub(crate) struct GenerationBudget {
     model: String,
     trace_id: String,
     deadline: Option<Instant>,
+    max_backups: usize,
     state: Mutex<SendState>,
 }
 
@@ -87,7 +88,7 @@ impl GenerationBudget {
         }
         if state
             .backup_started_at
-            .is_some_and(|start| state.sent > start)
+            .is_some_and(|start| state.sent >= start.saturating_add(self.max_backups.max(1)))
         {
             return Err(BudgetError::BackupLimit);
         }
@@ -221,12 +222,24 @@ pub(crate) fn enter(
     trace_id: &str,
     deadline: Option<Instant>,
 ) -> BudgetScope {
+    enter_with_max_backups(enabled, pool, model, trace_id, deadline, 1)
+}
+
+pub(crate) fn enter_with_max_backups(
+    enabled: bool,
+    pool: &str,
+    model: &str,
+    trace_id: &str,
+    deadline: Option<Instant>,
+    max_backups: usize,
+) -> BudgetScope {
     let active = enabled.then(|| {
         Arc::new(GenerationBudget {
             pool: pool.to_string(),
             model: model.to_string(),
             trace_id: trace_id.to_string(),
             deadline,
+            max_backups: max_backups.max(1),
             state: Mutex::new(SendState::default()),
         })
     });
@@ -396,5 +409,25 @@ mod tests {
         }
         assert!(!is_budget_error_message("connection reset by peer"));
         assert!(!is_deadline_error_message("connection timed out"));
+    }
+
+    #[test]
+    fn aggressive_max_backups_two_permits_third_send_before_backup_limit() {
+        let scope = enter_with_max_backups(
+            true,
+            "generation_budget_backup_two",
+            "model",
+            "trace",
+            None,
+            2,
+        );
+        let budget = current().unwrap();
+        budget.before_send().unwrap();
+        assert!(scope.reserve_backup_send());
+        budget.before_send().unwrap();
+        assert!(scope.reserve_backup_send());
+        budget.before_send().unwrap();
+        assert_eq!(scope.sent_count(), 3);
+        assert_eq!(budget.before_send(), Err(BudgetError::RequestLimit));
     }
 }

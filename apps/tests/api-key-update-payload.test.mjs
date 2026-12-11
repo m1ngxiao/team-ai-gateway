@@ -115,6 +115,27 @@ test("API key quota payload keeps the existing three-state presence contract", (
   });
   assert.equal(cleared.hasQuotaLimitTokens, true);
   assert.equal(cleared.quotaLimitTokens, null);
+
+  assert.equal("weeklyLimitCents" in omitted, false);
+  assert.equal("hasWeeklyLimitCents" in omitted, false);
+
+  const unlimitedWeekly = payloadModule.buildApiKeyUpdateInvokePayload("key-1", {
+    weeklyLimitCents: 0,
+  });
+  assert.equal(unlimitedWeekly.hasWeeklyLimitCents, true);
+  assert.equal(unlimitedWeekly.weeklyLimitCents, 0);
+
+  const customWeekly = payloadModule.buildApiKeyUpdateInvokePayload("key-1", {
+    weeklyLimitCents: 12000,
+  });
+  assert.equal(customWeekly.hasWeeklyLimitCents, true);
+  assert.equal(customWeekly.weeklyLimitCents, 12000);
+
+  const defaultWeekly = payloadModule.buildApiKeyUpdateInvokePayload("key-1", {
+    weeklyLimitCents: null,
+  });
+  assert.equal(defaultWeekly.hasWeeklyLimitCents, true);
+  assert.equal(defaultWeekly.weeklyLimitCents, null);
 });
 
 test("API key provider changes are explicit and preserve the selected upstream binding", () => {

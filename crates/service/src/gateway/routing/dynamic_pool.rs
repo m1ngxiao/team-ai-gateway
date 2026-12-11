@@ -18,8 +18,26 @@ const MODEL_OVERLOAD_BASE_MS: u64 = 3_000;
 const RECOVERY_MS: u64 = 30_000;
 const RECOVERY_SUCCESSES: u32 = 3;
 const RESET_BACKOFF_MS: u64 = 300_000;
+const ENV_RETRY_CAPACITY: &str = "CODEXMANAGER_DYNAMIC_RETRY_CAPACITY";
+const ENV_RETRY_COST: &str = "CODEXMANAGER_DYNAMIC_RETRY_COST";
 const BUCKET_CAPACITY: u8 = 15; // Fifths of a generation POST; capacity = 3.
 const RETRY_COST: u8 = 5;
+
+fn bucket_capacity() -> u8 {
+    std::env::var(ENV_RETRY_CAPACITY)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u8>().ok())
+        .map(|val| val.clamp(5, 100))
+        .unwrap_or(BUCKET_CAPACITY)
+}
+
+fn retry_cost() -> u8 {
+    std::env::var(ENV_RETRY_COST)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u8>().ok())
+        .map(|val| val.clamp(1, 25))
+        .unwrap_or(RETRY_COST)
+}
 const MAX_CIRCUITS: usize = 10_000;
 const MAX_POOLS: usize = 10_000;
 const IDLE_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -142,7 +160,7 @@ impl PoolState {
     fn new(now: u64) -> Self {
         Self {
             last_selected: None,
-            retry_units: BUCKET_CAPACITY,
+            retry_units: bucket_capacity(),
             last_used: now,
             active_permits: 0,
             retry_reservations: 0,
@@ -547,7 +565,7 @@ impl Runtime {
         let Some(bucket) = state.pool_mut(PoolKey::new(pool, model), now) else {
             return;
         };
-        bucket.retry_units = bucket.retry_units.saturating_add(1).min(BUCKET_CAPACITY);
+        bucket.retry_units = bucket.retry_units.saturating_add(1).min(bucket_capacity());
     }
 
     fn reserve_retry(self: &Arc<Self>, pool: &str, model: &str) -> Option<RetryReservation> {
@@ -555,11 +573,12 @@ impl Runtime {
         let now = self.clock.millis();
         let mut state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
         state.maintain(now);
+        let cost = retry_cost();
         let bucket = state.pool_mut(key.clone(), now)?;
-        if bucket.retry_units < RETRY_COST {
+        if bucket.retry_units < cost {
             return None;
         }
-        bucket.retry_units -= RETRY_COST;
+        bucket.retry_units -= cost;
         bucket.retry_reservations += 1;
         Some(RetryReservation {
             runtime: self.clone(),
@@ -625,8 +644,8 @@ pub(crate) fn refund_unconnected_retry(pool: &str, model: &str) {
         bucket.last_used = now;
         bucket.retry_units = bucket
             .retry_units
-            .saturating_add(RETRY_COST)
-            .min(BUCKET_CAPACITY);
+            .saturating_add(retry_cost())
+            .min(bucket_capacity());
     }
 }
 
@@ -634,10 +653,11 @@ pub(crate) fn refund_unconnected_retry(pool: &str, model: &str) {
 pub(crate) fn retry_available(pool: &str, model: &str) -> bool {
     let runtime = runtime();
     let state = crate::lock_utils::lock_recover(&runtime.state, "dynamic_pool");
+    let cost = retry_cost();
     state
         .pools
         .get(&PoolKey::new(pool, model))
-        .map(|bucket| bucket.retry_units >= RETRY_COST)
+        .map(|bucket| bucket.retry_units >= cost)
         .unwrap_or(state.pools.len() < MAX_POOLS)
 }
 
@@ -672,8 +692,8 @@ impl Drop for RetryReservation {
             bucket.last_used = self.runtime.clock.millis();
             bucket.retry_units = bucket
                 .retry_units
-                .saturating_add(RETRY_COST)
-                .min(BUCKET_CAPACITY);
+                .saturating_add(retry_cost())
+                .min(bucket_capacity());
         }
     }
 }

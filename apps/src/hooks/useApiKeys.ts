@@ -184,6 +184,10 @@ export function useApiKeys() {
                       "quotaLimitTokens" in variables.params
                         ? variables.params.quotaLimitTokens ?? null
                         : item.quotaLimitTokens,
+                    weeklyLimitCents:
+                      "weeklyLimitCents" in variables.params
+                        ? variables.params.weeklyLimitCents ?? null
+                        : item.weeklyLimitCents,
                   }
                 : item,
             )

@@ -28,6 +28,9 @@ services:
       CODEXMANAGER_DYNAMIC_OVERLOAD_ENABLED: ${DYNAMIC_OVERLOAD_ENABLED:-true}
       CODEXMANAGER_DYNAMIC_OVERLOAD_AGGRESSIVE: ${DYNAMIC_OVERLOAD_AGGRESSIVE:-true}
       CODEXMANAGER_DYNAMIC_RECOVERY_LIMIT: ${DYNAMIC_RECOVERY_LIMIT:-8}
+      CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS: ${KEY_WEEKLY_LIMIT_CENTS:-48000}
+      CODEXMANAGER_KEY_MAX_CONCURRENCY: ${KEY_MAX_CONCURRENCY:-3}
+      CODEXMANAGER_ACCOUNT_MAX_INFLIGHT: ${ACCOUNT_MAX_INFLIGHT:-0}
       CODEXMANAGER_CODEX_LATEST_SYNC_INTERVAL_SECS: ${CODEX_LATEST_SYNC_INTERVAL_SECS:-86400}
       CODEXMANAGER_HTTP_WORKER_MIN: ${HTTP_WORKERS:-8}
       CODEXMANAGER_HTTP_WORKER_MAX: ${HTTP_WORKERS:-8}
@@ -82,6 +85,11 @@ services:
     user: "10001:10001"
     restart: unless-stopped
     command: [python, -m, dashboard.collector, --config, /run/dashboard/collector.json, --source-db, /source/codexmanager.db, --output, /data/snapshot.json]
+    environment:
+      TZ: ${TZ:-UTC}
+      DASHBOARD_KEY_WEEKLY_LIMIT_CENTS: ${KEY_WEEKLY_LIMIT_CENTS:-48000}
+      DASHBOARD_KEY_MAX_CONCURRENCY: ${KEY_MAX_CONCURRENCY:-3}
+      DASHBOARD_ACCOUNT_MAX_INFLIGHT: ${ACCOUNT_MAX_INFLIGHT:-0}
     network_mode: none
     volumes:
       - type: bind
@@ -130,7 +138,11 @@ services:
       - "127.0.0.1:${STATS_PORT:-48763}:48763"
     environment:
       DASHBOARD_AUTH_FILE: /run/dashboard/auth.json
+      DASHBOARD_COLLECTOR_CONFIG: /run/dashboard/collector.json
       DASHBOARD_SNAPSHOT: /data/snapshot.json
+      DASHBOARD_GATEWAY_METRICS_URL: http://gateway:48760/metrics
+      DASHBOARD_SPEEDTEST_URL: http://gateway:48760/v1/responses
+      DASHBOARD_GATEWAY_RPC_URL: http://gateway:48760/rpc
     volumes:
       - type: bind
         source: ./data/dashboard
@@ -140,6 +152,11 @@ services:
       - type: bind
         source: ./private/auth.json
         target: /run/dashboard/auth.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./private/collector.json
+        target: /run/dashboard/collector.json
         read_only: true
         bind: {create_host_path: false}
     read_only: true

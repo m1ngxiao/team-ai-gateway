@@ -69,7 +69,14 @@ ALLOWED_COLUMNS = {
     "api_key_quota_limits": {"key_id", "quota_limit_tokens"},
     "request_logs": {"id", "key_id", "account_id", "model", "original_path", "status_code", "error", "duration_ms", "first_response_ms", "created_at"},
     "key_usage_hourly": {"key_id", "hour_start", "cost_cents"},
-    "key_quota_state": {"key_id", "epoch_at"},
+    "key_quota_state": {"key_id", "epoch_at", "weekly_limit_cents"},
+    "gateway_public_policy": {
+        "singleton_id",
+        "key_weekly_limit_cents",
+        "key_max_concurrency",
+        "account_max_inflight",
+        "updated_at",
+    },
     "request_token_stats": {"request_log_id", "key_id", "account_id", "model", "usage_included", "created_at", "actual_source_kind",
                             "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens",
                             "total_tokens", "estimated_cost_usd"},
@@ -165,18 +172,92 @@ def collect_key_next_release(connection, end, key_weekly_cents=None):
         return {}
 
 
-def collect_account_weekly_cents(connection, end):
+def _account_weekly_reset_at(row):
+    primary_window = row["window_minutes"]
+    primary_reset = optional_timestamp(row["resets_at"])
+    if isinstance(primary_window, int) and primary_window >= 10080 and primary_reset is not None:
+        return primary_reset
+    secondary_window = row["secondary_window_minutes"]
+    secondary_reset = optional_timestamp(row["secondary_resets_at"])
+    if isinstance(secondary_window, int) and secondary_window >= 10080 and secondary_reset is not None:
+        return secondary_reset
+    return primary_reset or secondary_reset
+
+
+def collect_key_weekly_limit_overrides(connection):
+    try:
+        rows = connection.execute("""
+          SELECT key_id, weekly_limit_cents
+          FROM key_quota_state
+          WHERE weekly_limit_cents IS NOT NULL
+        """).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    overrides = {}
+    for row in rows:
+        key_id = row["key_id"]
+        val = row["weekly_limit_cents"]
+        if isinstance(key_id, str) and key_id and isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            overrides[key_id] = val
+    return overrides
+
+
+def collect_public_policy(connection):
+    try:
+        row = connection.execute("""
+          SELECT key_weekly_limit_cents, key_max_concurrency, account_max_inflight
+          FROM gateway_public_policy
+          WHERE singleton_id = 1
+        """).fetchone()
+    except sqlite3.OperationalError:
+        return {}
+    if row is None:
+        return {}
+    policy = {}
+    for col, min_val, max_val in (
+        ("key_weekly_limit_cents", 0, 9007199254740991),
+        ("key_max_concurrency", 1, 64),
+        ("account_max_inflight", 0, 256),
+    ):
+        val = row[col]
+        if isinstance(val, int) and not isinstance(val, bool) and min_val <= val <= max_val:
+            policy[col] = val
+    return policy
+
+
+def collect_account_weekly_cents(connection, end, account_reset_map=None):
+    window_start = end - 604800
     try:
         rows = connection.execute("""
           SELECT account_id, SUM(COALESCE(estimated_cost_usd, 0)) AS used_usd
           FROM request_token_stats
           WHERE usage_included = 1 AND created_at >= ? AND account_id IS NOT NULL
           GROUP BY account_id
-        """, (end - 604800,)).fetchall()
+        """, (window_start,)).fetchall()
     except sqlite3.OperationalError:
         return {}
-    return {row["account_id"]: max(0, int(round(safe_number(row["used_usd"], floating=True) * 100)))
-            for row in rows}
+    result = {
+        row["account_id"]: max(0, int(round(safe_number(row["used_usd"], floating=True) * 100)))
+        for row in rows
+    }
+    if not account_reset_map:
+        return result
+    for account_id, reset_at in account_reset_map.items():
+        if not account_id or not isinstance(reset_at, int):
+            continue
+        cycle_start = reset_at - 604800
+        if window_start < cycle_start <= end:
+            try:
+                row = connection.execute("""
+                  SELECT SUM(COALESCE(estimated_cost_usd, 0)) AS used_usd
+                  FROM request_token_stats
+                  WHERE usage_included = 1 AND account_id = ? AND created_at >= ?
+                """, (account_id, cycle_start)).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            used = safe_number(row["used_usd"], floating=True) if row is not None else 0.0
+            result[account_id] = max(0, int(round(used * 100)))
+    return result
 
 
 def _safe_public_model(value, public_models):
@@ -420,7 +501,7 @@ def safe_label(value, fallback):
 
 
 def safe_status(value):
-    if value in {"active", "enabled", "available", "normal"}:
+    if value in {"active", "enabled", "available", "normal", "force_enabled"}:
         return "enabled"
     if value in {"disabled", "inactive", "paused"}:
         return "disabled"
@@ -925,8 +1006,10 @@ def collect_account_health(connection, today_ts, week_ts, end):
     return result
 
 
-def collect_model_weather(connection, today_ts, week_ts, end, public_models, speed):
+def collect_model_weather(connection, today_ts, week_ts, end, public_models, speed, now=None):
     """Real-time per-model health, overload signals, TTFT P50, and decode tok/s P50."""
+    now_ts = end if now is None else now
+    recent_ts = max(today_ts, now_ts - 3600)
     try:
         rows = connection.execute("""
           SELECT model,
@@ -936,6 +1019,14 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
               AND request_error_layer(status_code, error) IN ('client_cancelled', 'member_policy') THEN 1 ELSE 0 END) AS today_cancelled,
             SUM(CASE WHEN created_at >= ? AND error IS NOT NULL AND error <> ''
               AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS today_overloads,
+            SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS recent_requests,
+            SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS recent_success,
+            SUM(CASE WHEN created_at >= ? AND NOT (status_code >= 200 AND status_code <= 299)
+              AND request_error_layer(status_code, error) IN ('client_cancelled', 'member_policy') THEN 1 ELSE 0 END) AS recent_cancelled,
+            SUM(CASE WHEN created_at >= ? AND error IS NOT NULL AND error <> ''
+              AND request_error_category(status_code, error) = 'upstream_overloaded' THEN 1 ELSE 0 END) AS recent_overloads,
+            MAX(CASE WHEN created_at >= ? AND error IS NOT NULL AND error <> ''
+              AND request_error_category(status_code, error) = 'upstream_overloaded' THEN created_at ELSE NULL END) AS last_overload_at,
             COUNT(*) AS week_requests,
             SUM(CASE WHEN status_code >= 200 AND status_code <= 299 THEN 1 ELSE 0 END) AS week_success,
             SUM(CASE WHEN NOT (status_code >= 200 AND status_code <= 299)
@@ -945,7 +1036,12 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
           FROM request_logs
           WHERE created_at >= ? AND created_at < ? AND model IS NOT NULL
           GROUP BY model
-        """, (today_ts, today_ts, today_ts, today_ts, week_ts, end)).fetchall()
+        """, (
+            today_ts, today_ts, today_ts, today_ts,
+            recent_ts, recent_ts, recent_ts, recent_ts,
+            today_ts,
+            week_ts, end,
+        )).fetchall()
     except sqlite3.OperationalError:
         return []
 
@@ -959,6 +1055,11 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
             "today_success": safe_number(row["today_success"]),
             "today_cancelled": safe_number(row["today_cancelled"]),
             "today_overloads": safe_number(row["today_overloads"]),
+            "recent_requests": safe_number(row["recent_requests"]),
+            "recent_success": safe_number(row["recent_success"]),
+            "recent_cancelled": safe_number(row["recent_cancelled"]),
+            "recent_overloads": safe_number(row["recent_overloads"]),
+            "last_overload_at": optional_timestamp(row["last_overload_at"]),
             "week_requests": safe_number(row["week_requests"]),
             "week_success": safe_number(row["week_success"]),
             "week_cancelled": safe_number(row["week_cancelled"]),
@@ -997,11 +1098,19 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
         w_denom = max(0, w_req - item["week_cancelled"])
         w_rate = float(round(item["week_success"] * 100 / w_denom, 1)) if w_denom else (100.0 if w_req else None)
         t_overload = item["today_overloads"]
+        r_req = item["recent_requests"]
+        r_denom = max(0, r_req - item["recent_cancelled"])
+        r_rate = float(round(item["recent_success"] * 100 / r_denom, 1)) if r_denom else (100.0 if r_req else None)
+        r_overload = item["recent_overloads"]
         if w_req == 0:
             status = "idle"
-        elif t_overload >= 5 or (t_req >= 5 and t_rate is not None and t_rate < 75.0):
+        elif r_overload >= 5 or (r_denom >= 5 and r_rate is not None and r_rate < 75.0):
             status = "degraded"
-        elif t_overload >= 1 or (t_req >= 5 and t_rate is not None and t_rate < 92.0):
+        elif r_overload >= 1 or (r_denom >= 5 and r_rate is not None and r_rate < 92.0):
+            status = "busy"
+        elif r_denom > 0:
+            status = "smooth" if (r_rate is not None and r_rate >= 92.0) else "busy"
+        elif t_overload >= 5 or (t_denom >= 5 and t_rate is not None and t_rate < 75.0):
             status = "busy"
         else:
             status = "smooth"
@@ -1022,26 +1131,68 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
 
 
 DEFAULT_KEY_WEEKLY_LIMIT_CENTS = 48000
+DEFAULT_KEY_MAX_CONCURRENCY = 3
+DEFAULT_ACCOUNT_MAX_INFLIGHT = 5
 
 
-def key_weekly_limit_cents(config=None):
+def _parse_policy_int(value, min_val, max_val):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if min_val <= parsed <= max_val:
+        return parsed
+    return None
+
+
+def key_weekly_limit_cents(config=None, db_policy=None):
     for env_name in ("DASHBOARD_KEY_WEEKLY_LIMIT_CENTS", "CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS"):
-        raw = os.environ.get(env_name)
-        if raw is not None:
-            try:
-                parsed = int(raw.strip())
-                if parsed > 0:
-                    return parsed
-            except ValueError:
-                pass
-    if isinstance(config, dict) and config.get("weekly_limit_cents") is not None:
-        try:
-            parsed = int(config["weekly_limit_cents"])
-            if parsed > 0:
-                return parsed
-        except (TypeError, ValueError):
-            pass
+        parsed = _parse_policy_int(os.environ.get(env_name), 0, 9007199254740991)
+        if parsed is not None:
+            return parsed
+    if isinstance(db_policy, dict):
+        parsed = _parse_policy_int(db_policy.get("key_weekly_limit_cents"), 0, 9007199254740991)
+        if parsed is not None:
+            return parsed
+    if isinstance(config, dict):
+        parsed = _parse_policy_int(config.get("weekly_limit_cents"), 0, 9007199254740991)
+        if parsed is not None:
+            return parsed
     return DEFAULT_KEY_WEEKLY_LIMIT_CENTS
+
+
+def key_max_concurrency(config=None, db_policy=None):
+    for env_name in ("DASHBOARD_KEY_MAX_CONCURRENCY", "CODEXMANAGER_KEY_MAX_CONCURRENCY"):
+        parsed = _parse_policy_int(os.environ.get(env_name), 1, 64)
+        if parsed is not None:
+            return parsed
+    if isinstance(db_policy, dict):
+        parsed = _parse_policy_int(db_policy.get("key_max_concurrency"), 1, 64)
+        if parsed is not None:
+            return parsed
+    if isinstance(config, dict):
+        parsed = _parse_policy_int(config.get("key_max_concurrency"), 1, 64)
+        if parsed is not None:
+            return parsed
+    return DEFAULT_KEY_MAX_CONCURRENCY
+
+
+def account_max_inflight(config=None, db_policy=None):
+    for env_name in ("DASHBOARD_ACCOUNT_MAX_INFLIGHT", "CODEXMANAGER_ACCOUNT_MAX_INFLIGHT"):
+        parsed = _parse_policy_int(os.environ.get(env_name), 0, 256)
+        if parsed is not None:
+            return parsed
+    if isinstance(db_policy, dict):
+        parsed = _parse_policy_int(db_policy.get("account_max_inflight"), 0, 256)
+        if parsed is not None:
+            return parsed
+    if isinstance(config, dict):
+        parsed = _parse_policy_int(config.get("account_max_inflight"), 0, 256)
+        if parsed is not None:
+            return parsed
+    return DEFAULT_ACCOUNT_MAX_INFLIGHT
 
 
 def collect(config, now=None):
@@ -1115,12 +1266,15 @@ def collect(config, now=None):
             "recorded": aggregate(connection, None, end, public_models),
         }
         request_health = collect_request_health(connection, today, end, public_models)
+        db_policy = collect_public_policy(connection)
+        key_weekly_overrides = collect_key_weekly_limit_overrides(connection)
         key_weekly_cents = collect_key_weekly_cents(connection, end)
         key_next_release = collect_key_next_release(connection, end, key_weekly_cents)
-        account_weekly_cents = collect_account_weekly_cents(connection, end)
+        account_reset_map = {row["id"]: _account_weekly_reset_at(row) for row in raw_accounts}
+        account_weekly_cents = collect_account_weekly_cents(connection, end, account_reset_map)
         account_health = collect_account_health(connection, today_ts, week_ts, end)
         speed = collect_speed(connection, end, public_models)
-        model_weather = collect_model_weather(connection, today_ts, week_ts, end, public_models, speed)
+        model_weather = collect_model_weather(connection, today_ts, week_ts, end, public_models, speed, now=now)
 
         account_labels = {}
         for row in raw_accounts:
@@ -1150,6 +1304,7 @@ def collect(config, now=None):
         accounts.append({"id": pid, "label": account_labels[row["id"]],
                          "group_name": group_identity(row["group_name"], secret)[1],
                          "plan": plan, "status": safe_status(row["status"]),
+                         "force_enabled": str(row["status"] or "").strip().lower() == "force_enabled",
                          "primary": quota_window(row), "secondary": quota_window(row, "secondary_"),
                          "captured_at": optional_timestamp(row["captured_at"]),
                          "email": email_from_label(row["label"]),
@@ -1162,7 +1317,7 @@ def collect(config, now=None):
                          "weekly_used_cents": account_weekly_cents.get(row["id"], 0),
                          "weekly_limit_cents": None,
                          "weekly_remaining_cents": None,
-                         "weekly_reset_at": optional_timestamp(row["resets_at"]),
+                         "weekly_reset_at": account_reset_map.get(row["id"]),
                          "today_requests": ah.get("today_requests", 0),
                          "today_success_rate": ah.get("today_success_rate"),
                          "week_requests": ah.get("week_requests", 0),
@@ -1193,20 +1348,30 @@ def collect(config, now=None):
             "next_attempt_at": timestamp(usage["next_attempt_at"]) if usage else None,
             "last_error": claude_usage_error(usage["last_error"]) if usage else None,
         })
-    weekly_limit_cents = key_weekly_limit_cents(config)
+    default_weekly_limit_cents = key_weekly_limit_cents(config, db_policy)
+    policy = {
+        "key_weekly_limit_cents": default_weekly_limit_cents,
+        "key_max_concurrency": key_max_concurrency(config, db_policy),
+        "account_max_inflight": account_max_inflight(config, db_policy),
+    }
     keys = []
     for row in raw_keys:
         key_id = row["id"]
         pid = public_id("key", key_id, secret)
         release = key_next_release.get(key_id)
+        used_cents = key_weekly_cents.get(key_id, 0)
+        key_limit_cents = key_weekly_overrides.get(key_id, default_weekly_limit_cents)
+        weekly_unlimited = key_limit_cents == 0
+        remaining_cents = 0 if weekly_unlimited else max(0, key_limit_cents - used_cents)
         keys.append({"id": pid, "label": key_labels[key_id],
                      "group_name": group_identity(row["account_group_filter"], secret)[1],
                      "status": safe_status(row["status"]),
                      "last_used_at": optional_timestamp(row["last_used_at"]),
                      "usage": {name: data[0].get(key_id, zero()) for name, data in periods.items()},
-                     "weekly_used_cents": key_weekly_cents.get(key_id, 0),
-                     "weekly_limit_cents": weekly_limit_cents,
-                     "weekly_remaining_cents": max(0, weekly_limit_cents - key_weekly_cents.get(key_id, 0)),
+                     "weekly_used_cents": used_cents,
+                     "weekly_limit_cents": key_limit_cents,
+                     "weekly_remaining_cents": remaining_cents,
+                     "weekly_unlimited": weekly_unlimited,
                      "next_release_at": release[0] if release else None,
                      "next_release_cents": release[1] if release else 0,
                      **key_metadata(row, public_models)})
@@ -1226,7 +1391,7 @@ def collect(config, now=None):
                 "models_week": [{"model": model, "usage": item} for model, item in models],
                 "model_weather": model_weather,
                 "request_health": request_health, "recent_failures": recent_failures,
-                "speed": speed}
+                "speed": speed, "policy": policy}
     raw_origins = config.get("terminal_origins")
     if isinstance(raw_origins, dict) and isinstance(raw_origins.get("public"), dict):
         pub = raw_origins["public"]

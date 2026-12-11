@@ -11,6 +11,8 @@ type QuotaKey = {
   status: string;
   usedCents: number;
   limitCents: number;
+  weeklyLimitOverrideCents?: number | null;
+  unlimited?: boolean;
   remainingCents: number;
 };
 
@@ -18,6 +20,7 @@ type QuotaAccount = {
   accountId: string;
   label: string | null;
   status: string;
+  forceEnabled?: boolean;
   usedCents: number;
   limitCents: number;
   remainingCents: number;
@@ -124,7 +127,14 @@ export default function QuotaPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">{t("额度")}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {t("每 Key 滚动 7 天 $240；每账号自然周 $1,200。这里只做运营查看与重置。")}
+            {data && data.keyLimitCents <= 0
+              ? t("每 Key 默认不限周额度；每账号自然周 {accountLimit}。单 Key 可在「平台密钥」单独覆写。", {
+                  accountLimit: usd(data.accountLimitCents),
+                })
+              : t("每 Key 默认滚动 7 天 {keyLimit}；每账号自然周 {accountLimit}。单 Key 可在「平台密钥」单独设为无限制或自定义上限。", {
+                  keyLimit: usd(data?.keyLimitCents ?? 48000),
+                  accountLimit: usd(data?.accountLimitCents ?? 120000),
+                })}
           </p>
         </div>
         <div className="flex gap-2">
@@ -164,7 +174,14 @@ export default function QuotaPage() {
                     <td className="py-3 pr-4 font-medium">
                       {account.label?.trim() || account.accountId}
                     </td>
-                    <td className="py-3 pr-4">{account.status}</td>
+                    <td className="py-3 pr-4">
+                      <span>{account.status}</span>
+                      {account.forceEnabled || account.status === "force_enabled" ? (
+                        <span className="ml-2 inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                          {t("突破限额仍可用")}
+                        </span>
+                      ) : null}
+                    </td>
                     <td className="py-3 pr-4">
                       <div className="flex min-w-[180px] items-center gap-2">
                         <div className="h-2 flex-1 overflow-hidden rounded bg-muted">
@@ -208,20 +225,33 @@ export default function QuotaPage() {
               </thead>
               <tbody>
                 {(data?.keys ?? []).map((key) => {
-                  const percent = usagePercent(key.usedCents, key.limitCents);
+                  const isUnlimited = Boolean(key.unlimited || key.limitCents <= 0);
+                  const percent = isUnlimited ? 0 : usagePercent(key.usedCents, key.limitCents);
                   return (
                     <tr key={key.keyId} className="border-t">
                       <td className="py-3 pr-4 font-medium">{key.name?.trim() || key.keyId}</td>
-                      <td className="py-3 pr-4">{key.status}</td>
+                      <td className="py-3 pr-4">
+                        <span>{key.status}</span>
+                        {isUnlimited ? (
+                          <span className="ml-2 inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                            {t("无限制")}
+                          </span>
+                        ) : null}
+                      </td>
                       <td className="py-3 pr-4">
                         <div className="flex min-w-[180px] items-center gap-2">
                           <div className="h-2 flex-1 overflow-hidden rounded bg-muted">
-                            <div className={`h-full ${meterClass(percent)}`} style={{ width: `${percent}%` }} />
+                            <div
+                              className={`h-full ${isUnlimited ? "bg-emerald-500" : meterClass(percent)}`}
+                              style={{ width: `${isUnlimited ? 100 : percent}%` }}
+                            />
                           </div>
                           <span className="w-20 text-right tabular-nums">{usd(key.usedCents)}</span>
                         </div>
                       </td>
-                      <td className="py-3 pr-4 tabular-nums">{usd(key.remainingCents)}</td>
+                      <td className="py-3 pr-4 tabular-nums">
+                        {isUnlimited ? t("不限额") : usd(key.remainingCents)}
+                      </td>
                       <td className="py-3 pr-4">
                         <Button
                           size="sm"
