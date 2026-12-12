@@ -2831,3 +2831,41 @@ fn responses_to_chat_completions_preserves_audio_file_and_video_parts() {
     assert_eq!(parts[3]["type"], "input_video_reference");
     assert_eq!(parts[3]["file_id"], "file_vid_9");
 }
+
+#[test]
+fn official_responses_upstream_preserves_background_for_experimental_persistent() {
+    let body = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "background": true,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        "tools": [{"type": "clock"}],
+        "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}
+    });
+
+    let official_out = apply_request_overrides(
+        "/v1/responses",
+        serde_json::to_vec(&body).expect("serialize body"),
+        None,
+        Some("high"),
+        Some("https://api.openai.com/v1"),
+    );
+    let official_value: serde_json::Value =
+        serde_json::from_slice(&official_out).expect("parse official output");
+    assert_eq!(official_value.get("background"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        official_value["reasoning"]["experimental"]["persistent"]["deadline"],
+        "24h"
+    );
+    assert!(official_value["reasoning"].get("effort").is_none());
+
+    let codex_out = apply_request_overrides(
+        "/v1/responses",
+        serde_json::to_vec(&body).expect("serialize body"),
+        None,
+        Some("high"),
+        Some("https://chatgpt.com/backend-api/codex"),
+    );
+    let codex_value: serde_json::Value =
+        serde_json::from_slice(&codex_out).expect("parse codex output");
+    assert!(codex_value.get("background").is_none());
+}
