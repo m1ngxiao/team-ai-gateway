@@ -27,7 +27,7 @@ let terminalOriginMode = "public";
 const VIEW_META = {
   overview: { eyebrow: "OBSERVATORY · COMMAND DECK", title: "团队调度与健康概览" },
   errors: { eyebrow: "PILLAR 03 · DAILY ERROR DIAGNOSTICS", title: "中转站每日报错与含义诊断" },
-  keys: { eyebrow: "PILLAR 01 · MEMBER QUOTAS", title: "成员专属 Key 与 $480 额度" },
+  keys: { eyebrow: "PILLAR 01 · MEMBER QUOTAS", title: "成员专属 Key 与 $960 额度" },
   accounts: { eyebrow: "PILLAR 02 · SHARED GPT POOL", title: "GPT 共享 Pro 20X 账号池" },
   usage: { eyebrow: "CONSUMPTION & GROUPS", title: "团队用量、分组与模型分布" },
   models: { eyebrow: "MODEL WEATHER & CATALOG", title: "模型实时气象与价格目录" },
@@ -37,7 +37,7 @@ const VIEW_META = {
 const LAYER_META = {
   gateway_pool: { label: "网关与共享号池", owner: "网关 / 容量迭代", tone: "rose", desc: "本地处理异常、3 号池并发打满或共享账号短冷却" },
   upstream_openai: { label: "OpenAI 上游波动", owner: "外部上游 / 网络", tone: "amber", desc: "官方模型容量繁忙、安全风控拦截或跨境流中断" },
-  member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$480 滚动周额度满、单 Key 并发上限或 Key / 模型参数配置有误，净成功率已剔除" },
+  member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$960 滚动周额度满、单 Key 并发上限或 Key / 模型参数配置有误，净成功率已剔除" },
   client_cancelled: { label: "客户端主动取消", owner: "正常手动停止", tone: "muted", desc: "IDE 点击 Stop 或本地断连（499），净成功率已剔除" },
 };
 
@@ -2235,14 +2235,14 @@ function renderTerminalModal() {
     "",
     `# 重要：Codex CLI 会在客户端本地拦截内置的 /usage 与 /quota，不会发往中转站；`,
     `# 请直接发 "?usage"、"?quota"、"#usage" 或 "查额度"。`,
-    `# 同时支持 Codex 新版 WebSocket 通道与 HTTP /v1/responses，且 Key 用满 $480 后依然可查。`,
+    `# 同时支持 Codex 新版 WebSocket 通道与 HTTP /v1/responses，且 Key 用满 $960 后依然可查。`,
     `# 每次响应头也会自动替换为本 Key 的 x-codex-* 滚动配额信息。`,
   ].join("\n");
 
   body.replaceChildren(
     toolbar,
     previewSection,
-    buildSnippetBlock("方式 1 · 对话内直接发送（零配置 · Codex CLI 直接查询）", "本地拦截响应耗时 <1ms，计费日志固定 0 Token / $0.00，甚至 Key 用满 $480 后依然可查。", chatSnippet),
+    buildSnippetBlock("方式 1 · 对话内直接发送（零配置 · Codex CLI 直接查询）", "本地拦截响应耗时 <1ms，计费日志固定 0 Token / $0.00，甚至 Key 用满 $960 后依然可查。", chatSnippet),
     buildSnippetBlock("方式 2 · 终端 curl / gq 快捷命令（零消耗 · JSON / 卡片 / Statusline）", "公网与内网入口均统一走 /v1/usage，支持 ?pretty=1 / ?format=statusline / 默认 JSON 三种格式。", curlSnippet)
   );
 }

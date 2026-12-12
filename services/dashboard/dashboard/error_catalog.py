@@ -20,7 +20,7 @@ LAYER_META = {
     "member_policy": {
         "label": "个人额度与配置",
         "owner": "成员侧 Key / 参数",
-        "description": "个人滚动 7 天 $480 额度用尽、单 Key 并发上限、Key 缺失或模型/参数配置错误（不计入系统异常与净成功率）。",
+        "description": "个人滚动 7 天 $960 额度用尽、单 Key 并发上限、Key 缺失或模型/参数配置错误（不计入系统异常与净成功率）。",
     },
     "client_cancelled": {
         "label": "客户端主动取消",
