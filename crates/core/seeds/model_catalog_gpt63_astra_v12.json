@@ -1,0 +1,91 @@
+{
+  "revision": 12,
+  "source_sha256": "5f900c6f324dbf75bf0c90babcb4c1a680e572dab1fe5c5135062b17a7c9e3af",
+  "models": [
+    {
+      "slug": "gpt-6.3-astra",
+      "display_name": "GPT-6.3-Astra",
+      "description": "Our most capable and intuitive model.",
+      "visibility": "list",
+      "priority": 1,
+      "default_reasoning_effort": "medium",
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "capabilities": {
+        "reasoning_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra",
+          "persistent"
+        ],
+        "service_tiers": [
+          "priority"
+        ],
+        "additional_speed_tiers": [
+          "fast"
+        ],
+        "input_modalities": [
+          "text",
+          "image",
+          "audio"
+        ],
+        "supported_endpoints": [
+          "/v1/responses",
+          "/v1/chat/completions"
+        ],
+        "api_context_window": 1050000,
+        "max_output_tokens": 128000,
+        "prefer_websockets": true,
+        "supports_parallel_tool_calls": true,
+        "supports_reasoning_summaries": true,
+        "default_reasoning_summary": "none",
+        "supports_verbosity": true,
+        "default_verbosity": "low",
+        "supports_image_detail_original": true,
+        "supports_search_tool": true,
+        "apply_patch_tool_type": "freeform",
+        "web_search_tool_type": "text_and_image",
+        "shell_type": "shell_command",
+        "truncation_mode": "tokens",
+        "truncation_limit": 10000,
+        "experimental_supported_tools": [
+          "request_user_input_async",
+          "send_message_to_user_async",
+          "clock",
+          "literature_search_query",
+          "multi_agent_v2_in_code_mode"
+        ],
+        "minimal_client_version": "0.177.0",
+        "default_service_tier": null,
+        "auto_compact_token_limit": null,
+        "comp_hash": "3000",
+        "tool_mode": "code_mode_only",
+        "multi_agent_version": "v2",
+        "multi_agent_reasoning_effort": "xhigh",
+        "use_responses_lite": true,
+        "include_skills_usage_instructions": false
+      },
+      "price_status": "official",
+      "price_source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "price_tiers": [
+        {
+          "min_input_tokens": 0,
+          "input_microusd_per_1m": 8000000,
+          "cached_input_microusd_per_1m": 400000,
+          "cache_write_microusd_per_1m": 10000000,
+          "output_microusd_per_1m": 40000000
+        },
+        {
+          "min_input_tokens": 272001,
+          "input_microusd_per_1m": 16000000,
+          "cached_input_microusd_per_1m": 800000,
+          "cache_write_microusd_per_1m": 20000000,
+          "output_microusd_per_1m": 60000000
+        }
+      ]
+    }
+  ]
+}

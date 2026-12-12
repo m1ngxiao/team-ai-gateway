@@ -124,7 +124,7 @@ def test_old_snapshot_remains_compatible(sample):
     assert parsed.request_health is None
 
 
-@pytest.mark.parametrize("description", list(DESCRIPTION_ZH), ids=["gpt62-sol", "gpt62-astra", "gpt61-terra", "astra", "gpt61-sol", "gpt6-luna", "gpt6-sol", "sol", "terra", "luna", "5.5", "5.4", "mini", "5.2", "image"])
+@pytest.mark.parametrize("description", list(DESCRIPTION_ZH), ids=["gpt63-astra", "gpt62-sol", "gpt62-astra", "gpt61-terra", "astra", "gpt61-sol", "gpt6-luna", "gpt6-sol", "sol", "terra", "luna", "5.5", "5.4", "mini", "5.2", "image"])
 def test_builtin_descriptions_are_translated_without_changing_model_ids(sample, description):
     with sqlite3.connect(sample["db"]) as db:
         db.execute("UPDATE models SET description=?", (description,))
@@ -157,3 +157,31 @@ def test_catalog_sorts_by_official_release_date_desc_and_auto_dates_new_models(s
         ("gpt-6.1-terra", "2026-10-26"),
         ("gpt-6-astra", "2026-09-03"),
     ]
+
+
+def test_gpt63_astra_official_release_date_and_zh_description(sample):
+    from datetime import datetime, timezone
+
+    fallback_ts = int(datetime(2026, 12, 12, 4, 0, tzinfo=timezone.utc).timestamp())
+    with sqlite3.connect(sample["db"]) as db:
+        db.execute("ALTER TABLE models ADD COLUMN created_at INT")
+        db.execute(
+            "INSERT INTO models(id,slug,display_name,description,origin,enabled,visibility,supported_in_api,instructions_mode,sort_order,created_at) "
+            "VALUES('builtin:gpt-6.3-astra','gpt-6.3-astra','GPT-6.3-Astra','Our most capable and intuitive model.','builtin',1,'list',1,'passthrough',1,?)",
+            (fallback_ts,),
+        )
+        db.execute(
+            "INSERT INTO model_prices(model_id,price_status,input_microusd_per_1m,cached_input_microusd_per_1m,cache_write_microusd_per_1m,output_microusd_per_1m) "
+            "VALUES('builtin:gpt-6.3-astra','official',8000000,400000,10000000,40000000)"
+        )
+    catalog = collect(sample["config"], sample["now"])["model_catalog"]
+    astra = next(item for item in catalog if item["model"] == "gpt-6.3-astra")
+    assert astra["release_date"] == "2026-12-11"
+    assert astra["description"] == "我们最强大、最直观的旗舰模型。"
+    assert astra["price"] == {
+        "status": "official",
+        "input_usd_per_million": 8.0,
+        "cached_input_usd_per_million": 0.4,
+        "cache_write_usd_per_million": 10.0,
+        "output_usd_per_million": 40.0,
+    }

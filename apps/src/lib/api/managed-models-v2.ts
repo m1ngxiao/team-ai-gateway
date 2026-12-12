@@ -147,6 +147,7 @@ function serviceTierDescription(modelSlug: string, id: string): string {
   if (id.toLowerCase() === "priority") {
     const normalizedSlug = modelSlug.toLowerCase();
     if (
+      normalizedSlug === "gpt-6.3-astra" ||
       normalizedSlug === "gpt-6.2-astra" ||
       normalizedSlug === "gpt-6.2-sol" ||
       normalizedSlug === "gpt-6-astra" ||

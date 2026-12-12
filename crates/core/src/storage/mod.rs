@@ -28,6 +28,7 @@ mod model_groups;
 mod model_options;
 mod model_price_rules;
 mod model_sources;
+mod openai_file_bindings;
 mod plugins;
 mod proxy_profiles;
 mod proxy_tests;
@@ -50,6 +51,7 @@ pub use model_catalog_v2::{
     ModelFastPolicyV2, ModelPriceV2, ModelRouteV2, OfficialCatalogModelSyncV2,
     OfficialCatalogReconcileResultV2,
 };
+pub use openai_file_bindings::OpenaiFileBinding;
 pub use proxy_profiles::derive_proxy_profile_url_metadata;
 pub use quota_ledger::{
     AccountWeeklyUsage, KeyQuotaState, KeyRollingUsageSummary, QuotaResetEvent,
@@ -2391,6 +2393,11 @@ impl Storage {
             include_str!("../../migrations/140_quota_ledger_usage_included.sql"),
         )?;
         self.apply_model_catalog_gpt62_models_migration()?;
+        self.apply_model_catalog_gpt63_astra_migration()?;
+        self.apply_sql_migration(
+            "145_openai_file_bindings",
+            include_str!("../../migrations/145_openai_file_bindings.sql"),
+        )?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_account_group_filter_column()?;
         self.ensure_aggregate_apis_table()?;

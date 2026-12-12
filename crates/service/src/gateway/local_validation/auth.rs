@@ -266,7 +266,7 @@ mod tests {
                 .insert_request_token_stat(&RequestTokenStat {
                     request_log_id: if id == "gk_capped" { 101 } else { 102 },
                     key_id: Some(id.to_string()),
-                    estimated_cost_usd: Some(500.0),
+                    estimated_cost_usd: Some((codexmanager_core::storage::DEFAULT_KEY_WEEKLY_LIMIT_CENTS as f64 / 100.0) + 20.0),
                     created_at: now - 60,
                     ..RequestTokenStat::default()
                 })

@@ -5,8 +5,8 @@ use super::{now_ts, Storage};
 pub const SECONDS_PER_HOUR: i64 = 60 * 60;
 pub const SECONDS_PER_WEEK: i64 = 7 * 24 * SECONDS_PER_HOUR;
 
-/// Default per-key rolling weekly budget: $480.00.
-pub const DEFAULT_KEY_WEEKLY_LIMIT_CENTS: i64 = 48_000;
+/// Default per-key rolling weekly budget: $960.00.
+pub const DEFAULT_KEY_WEEKLY_LIMIT_CENTS: i64 = 96_000;
 
 /// Resolve the active per-key rolling weekly budget in cents (override via CODEXMANAGER_KEY_WEEKLY_LIMIT_CENTS; 0 = unlimited).
 pub fn key_weekly_limit_cents() -> i64 {
@@ -16,8 +16,8 @@ pub fn key_weekly_limit_cents() -> i64 {
         .filter(|&value| value >= 0)
         .unwrap_or(DEFAULT_KEY_WEEKLY_LIMIT_CENTS)
 }
-/// Default per-account weekly budget: $1,200.00.
-pub const DEFAULT_ACCOUNT_WEEKLY_LIMIT_CENTS: i64 = 120_000;
+/// Default per-account weekly budget: $2,400.00.
+pub const DEFAULT_ACCOUNT_WEEKLY_LIMIT_CENTS: i64 = 240_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRollingUsageSummary {

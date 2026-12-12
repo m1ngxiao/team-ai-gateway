@@ -19,7 +19,7 @@ fn prices() -> (Storage, Vec<CatalogModelPrice>) {
 #[test]
 fn catalog_prices_are_exact_and_missing_prices_do_not_fallback() {
     let (_storage, prices) = prices();
-    assert_eq!(prices.len(), 16);
+    assert_eq!(prices.len(), 17);
     let gpt6_sol = resolve_model_price_from_catalog(&prices, "gpt-6-sol", 0).expect("GPT-6 Sol");
     assert_close(gpt6_sol.input_price_per_1m, 2.0);
     assert_close(gpt6_sol.cached_input_price_per_1m, 0.2);
@@ -32,6 +32,11 @@ fn catalog_prices_are_exact_and_missing_prices_do_not_fallback() {
     assert_close(gpt6_sol_long.cache_write_price_per_1m, 5.0);
     assert_close(gpt6_sol_long.output_price_per_1m, 15.0);
     for (slug, standard_rates, long_rates) in [
+        (
+            "gpt-6.3-astra",
+            (8.0, 0.40, 10.0, 40.0),
+            (16.0, 0.80, 20.0, 60.0),
+        ),
         (
             "gpt-6.1-sol",
             (2.0, 0.10, 2.50, 10.0),

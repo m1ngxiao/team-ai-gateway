@@ -256,15 +256,22 @@ fn apply_model_forward_rule_if_needed(obj: &mut serde_json::Map<String, Value>) 
     true
 }
 
-fn normalize_client_ultra_for_upstream(obj: &mut serde_json::Map<String, Value>) -> bool {
+fn normalize_client_orchestrated_reasoning_for_upstream(
+    obj: &mut serde_json::Map<String, Value>,
+) -> bool {
     let mut changed = false;
+    let should_rewrite = |effort: &str| {
+        let trimmed = effort.trim();
+        trimmed.eq_ignore_ascii_case("ultra") || trimmed.eq_ignore_ascii_case("persistent")
+    };
     if let Some(Value::String(effort)) = obj.get_mut("reasoning_effort") {
-        if effort.trim().eq_ignore_ascii_case("ultra") {
-            *effort =
+        if should_rewrite(effort) {
+            if let Some(normalized) =
                 crate::reasoning_effort::normalize_client_reasoning_effort_for_upstream(effort)
-                    .expect("ultra must normalize to an upstream effort")
-                    .to_string();
-            changed = true;
+            {
+                *effort = normalized.to_string();
+                changed = true;
+            }
         }
     }
     if let Some(Value::String(effort)) = obj
@@ -272,12 +279,13 @@ fn normalize_client_ultra_for_upstream(obj: &mut serde_json::Map<String, Value>)
         .and_then(Value::as_object_mut)
         .and_then(|reasoning| reasoning.get_mut("effort"))
     {
-        if effort.trim().eq_ignore_ascii_case("ultra") {
-            *effort =
+        if should_rewrite(effort) {
+            if let Some(normalized) =
                 crate::reasoning_effort::normalize_client_reasoning_effort_for_upstream(effort)
-                    .expect("ultra must normalize to an upstream effort")
-                    .to_string();
-            changed = true;
+            {
+                *effort = normalized.to_string();
+                changed = true;
+            }
         }
     }
     changed
@@ -671,7 +679,7 @@ fn apply_request_overrides_with_prompt_cache_key_mode(
                 changed = true;
             }
 
-            if normalize_client_ultra_for_upstream(obj) {
+            if normalize_client_orchestrated_reasoning_for_upstream(obj) {
                 changed = true;
             }
 

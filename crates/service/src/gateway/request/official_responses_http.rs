@@ -533,12 +533,40 @@ pub(crate) fn normalize_dynamic_tools_to_tools(path: &str, obj: &mut Map<String,
     true
 }
 
+pub(crate) fn request_uses_persistent_reasoning(obj: &Map<String, Value>) -> bool {
+    if obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(crate::reasoning_effort::is_persistent_mode_effort_value)
+    {
+        return true;
+    }
+    let Some(reasoning_obj) = obj.get("reasoning").and_then(Value::as_object) else {
+        return false;
+    };
+    if reasoning_obj
+        .get("effort")
+        .and_then(Value::as_str)
+        .is_some_and(crate::reasoning_effort::is_persistent_mode_effort_value)
+    {
+        return true;
+    }
+    reasoning_obj
+        .get("experimental")
+        .and_then(Value::as_object)
+        .and_then(|experimental| experimental.get("persistent"))
+        .is_some_and(|value| !value.is_null())
+}
+
 pub(crate) fn apply_reasoning_override(
     path: &str,
     obj: &mut Map<String, Value>,
     reasoning_effort: Option<&str>,
 ) -> bool {
     if !is_responses_path(path) {
+        return false;
+    }
+    if request_uses_persistent_reasoning(obj) {
         return false;
     }
     let Some(level) = reasoning_effort else {

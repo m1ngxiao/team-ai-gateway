@@ -471,6 +471,372 @@ fn ensure_non_text_model_not_used_for_text_request(
     ))
 }
 
+fn normalize_audio_mime_from_format(format: Option<&str>) -> String {
+    let Some(raw) = format.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "audio/wav".to_string();
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("audio/") {
+        return lower;
+    }
+    match lower.as_str() {
+        "wav" | "wave" => "audio/wav".to_string(),
+        "mp3" | "mpeg" => "audio/mpeg".to_string(),
+        "m4a" | "mp4" | "aac" => "audio/mp4".to_string(),
+        "webm" => "audio/webm".to_string(),
+        "ogg" | "opus" => "audio/ogg".to_string(),
+        "flac" => "audio/flac".to_string(),
+        "pcm" | "pcm16" | "s16le" => "audio/pcm".to_string(),
+        _ => "audio/wav".to_string(),
+    }
+}
+
+fn strip_sediment_prefix(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix("sediment://").unwrap_or(trimmed)
+}
+
+fn normalize_chat_audio_part(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if let Some(file_id) = obj
+        .get("file_id")
+        .and_then(serde_json::Value::as_str)
+        .map(strip_sediment_prefix)
+        .filter(|value| !value.is_empty())
+    {
+        let mut mapped = serde_json::Map::new();
+        mapped.insert(
+            "type".to_string(),
+            serde_json::Value::String("input_audio".to_string()),
+        );
+        mapped.insert(
+            "file_id".to_string(),
+            serde_json::Value::String(file_id.to_string()),
+        );
+        if let Some(breakpoint) = obj.get("prompt_cache_breakpoint") {
+            mapped.insert("prompt_cache_breakpoint".to_string(), breakpoint.clone());
+        }
+        return Some(serde_json::Value::Object(mapped));
+    }
+
+    if let Some(audio_url) = obj
+        .get("audio_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let mut mapped = serde_json::Map::new();
+        mapped.insert(
+            "type".to_string(),
+            serde_json::Value::String("input_audio".to_string()),
+        );
+        mapped.insert(
+            "audio_url".to_string(),
+            serde_json::Value::String(audio_url.to_string()),
+        );
+        if let Some(format) = obj.get("format").filter(|value| value.is_object()) {
+            mapped.insert("format".to_string(), format.clone());
+        }
+        if let Some(breakpoint) = obj.get("prompt_cache_breakpoint") {
+            mapped.insert("prompt_cache_breakpoint".to_string(), breakpoint.clone());
+        }
+        return Some(serde_json::Value::Object(mapped));
+    }
+
+    let nested = obj
+        .get("input_audio")
+        .or_else(|| obj.get("audio"))
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(obj);
+
+    if let Some(file_id) = nested
+        .get("file_id")
+        .and_then(serde_json::Value::as_str)
+        .map(strip_sediment_prefix)
+        .filter(|value| !value.is_empty())
+    {
+        let mut mapped = serde_json::Map::new();
+        mapped.insert(
+            "type".to_string(),
+            serde_json::Value::String("input_audio".to_string()),
+        );
+        mapped.insert(
+            "file_id".to_string(),
+            serde_json::Value::String(file_id.to_string()),
+        );
+        if let Some(breakpoint) = obj.get("prompt_cache_breakpoint") {
+            mapped.insert("prompt_cache_breakpoint".to_string(), breakpoint.clone());
+        }
+        return Some(serde_json::Value::Object(mapped));
+    }
+
+    let raw_data = nested
+        .get("data")
+        .or_else(|| nested.get("audio_url"))
+        .or_else(|| nested.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let format_str = nested
+        .get("format")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            nested
+                .get("format")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|fmt| fmt.get("type"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| nested.get("media_type").and_then(serde_json::Value::as_str))
+        .or_else(|| nested.get("mime_type").and_then(serde_json::Value::as_str));
+    let mime = normalize_audio_mime_from_format(format_str);
+    let audio_url = if raw_data.starts_with("data:")
+        || raw_data.starts_with("http://")
+        || raw_data.starts_with("https://")
+        || raw_data.starts_with("sediment://")
+    {
+        raw_data.to_string()
+    } else {
+        format!("data:{mime};base64,{raw_data}")
+    };
+
+    let mut mapped = serde_json::Map::new();
+    mapped.insert(
+        "type".to_string(),
+        serde_json::Value::String("input_audio".to_string()),
+    );
+    mapped.insert("audio_url".to_string(), serde_json::Value::String(audio_url));
+    if let Some(format_obj) = nested.get("format").filter(|value| value.is_object()) {
+        mapped.insert("format".to_string(), format_obj.clone());
+    } else if mime == "audio/pcm" {
+        let sample_rate = nested
+            .get("sample_rate")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(16_000);
+        mapped.insert(
+            "format".to_string(),
+            serde_json::json!({
+                "type": "audio/pcm",
+                "sample_rate": sample_rate
+            }),
+        );
+    }
+    if let Some(breakpoint) = obj.get("prompt_cache_breakpoint") {
+        mapped.insert("prompt_cache_breakpoint".to_string(), breakpoint.clone());
+    }
+    Some(serde_json::Value::Object(mapped))
+}
+
+fn normalize_chat_video_part(
+    kind: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let nested = obj
+        .get("video_url")
+        .or_else(|| obj.get("video"))
+        .and_then(serde_json::Value::as_object);
+    let execution = obj
+        .get("execution")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            nested
+                .and_then(|n| n.get("execution"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("server");
+
+    let url_str = obj
+        .get("video_url")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            nested
+                .and_then(|n| n.get("url"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| obj.get("url").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let explicit_file_id = obj
+        .get("file_id")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            nested
+                .and_then(|n| n.get("file_id"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(strip_sediment_prefix)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            url_str
+                .and_then(|url| url.strip_prefix("sediment://"))
+                .filter(|value| !value.is_empty())
+        });
+
+    if let Some(file_id) = explicit_file_id {
+        let mut mapped = serde_json::Map::new();
+        mapped.insert(
+            "type".to_string(),
+            serde_json::Value::String("input_video_reference".to_string()),
+        );
+        mapped.insert(
+            "execution".to_string(),
+            serde_json::Value::String(execution.to_string()),
+        );
+        mapped.insert(
+            "file_id".to_string(),
+            serde_json::Value::String(file_id.to_string()),
+        );
+        if let Some(breakpoint) = obj.get("prompt_cache_breakpoint") {
+            mapped.insert("prompt_cache_breakpoint".to_string(), breakpoint.clone());
+        }
+        return Some(serde_json::Value::Object(mapped));
+    }
+
+    if kind == "input_video_reference" {
+        return Some(serde_json::Value::Object(obj.clone()));
+    }
+
+    let url = url_str?;
+    let mut mapped = serde_json::Map::new();
+    mapped.insert(
+        "type".to_string(),
+        serde_json::Value::String("input_video".to_string()),
+    );
+    mapped.insert(
+        "video_url".to_string(),
+        serde_json::Value::String(url.to_string()),
+    );
+    if let Some(detail) = obj
+        .get("detail")
+        .or_else(|| nested.and_then(|n| n.get("detail")))
+    {
+        mapped.insert("detail".to_string(), detail.clone());
+    }
+    Some(serde_json::Value::Object(mapped))
+}
+
+fn normalize_chat_file_part(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let source = obj
+        .get("file")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(obj);
+    let mut mapped = serde_json::Map::new();
+    mapped.insert(
+        "type".to_string(),
+        serde_json::Value::String("input_file".to_string()),
+    );
+    let mut has_locator = false;
+    if let Some(file_id) = source
+        .get("file_id")
+        .and_then(serde_json::Value::as_str)
+        .map(strip_sediment_prefix)
+        .filter(|value| !value.is_empty())
+    {
+        mapped.insert(
+            "file_id".to_string(),
+            serde_json::Value::String(file_id.to_string()),
+        );
+        has_locator = true;
+    }
+    if let Some(file_data) = source
+        .get("file_data")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        mapped.insert(
+            "file_data".to_string(),
+            serde_json::Value::String(file_data.to_string()),
+        );
+        has_locator = true;
+    }
+    if let Some(file_url) = source
+        .get("file_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        mapped.insert(
+            "file_url".to_string(),
+            serde_json::Value::String(file_url.to_string()),
+        );
+        has_locator = true;
+    }
+    if !has_locator {
+        return None;
+    }
+    if let Some(filename) = source
+        .get("filename")
+        .or_else(|| source.get("file_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        mapped.insert(
+            "filename".to_string(),
+            serde_json::Value::String(filename.to_string()),
+        );
+    }
+    if let Some(detail) = source
+        .get("detail")
+        .or_else(|| obj.get("detail"))
+        .filter(|value| !value.is_null())
+    {
+        mapped.insert("detail".to_string(), detail.clone());
+    }
+    Some(serde_json::Value::Object(mapped))
+}
+
+fn value_has_server_video_reference(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(obj) => {
+            if obj.get("type").and_then(serde_json::Value::as_str) == Some("input_video_reference")
+            {
+                let execution = obj
+                    .get("execution")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("server");
+                if execution.eq_ignore_ascii_case("server") {
+                    return true;
+                }
+            }
+            obj.values().any(value_has_server_video_reference)
+        }
+        serde_json::Value::Array(items) => items.iter().any(value_has_server_video_reference),
+        _ => false,
+    }
+}
+
+fn ensure_server_video_read_tool(rewritten: &mut serde_json::Map<String, serde_json::Value>) {
+    let tools = rewritten
+        .entry("tools".to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if !tools.is_array() {
+        *tools = serde_json::Value::Array(Vec::new());
+    }
+    if let Some(items) = tools.as_array_mut() {
+        let already_present = items.iter().any(|tool| {
+            tool.as_object()
+                .and_then(|obj| obj.get("type"))
+                .and_then(serde_json::Value::as_str)
+                == Some("video_read")
+        });
+        if !already_present {
+            items.push(serde_json::json!({
+                "type": "video_read",
+                "execution": "server"
+            }));
+        }
+    }
+}
+
 fn chat_content_to_responses_parts(
     content: &serde_json::Value,
     assistant: bool,
@@ -501,8 +867,42 @@ fn chat_content_to_responses_parts(
                             .and_then(|value| value.get("url"))
                             .cloned()
                             .unwrap_or_else(|| image_url.clone());
-                        serde_json::json!({ "type": "input_image", "image_url": url })
+                        let mut mapped =
+                            serde_json::json!({ "type": "input_image", "image_url": url });
+                        if let Some(detail) = image_url
+                            .as_object()
+                            .and_then(|value| value.get("detail"))
+                            .or_else(|| obj.get("detail"))
+                        {
+                            if let Some(map) = mapped.as_object_mut() {
+                                map.insert("detail".to_string(), detail.clone());
+                            }
+                        }
+                        mapped
                     }),
+                    "input_image" => {
+                        let mut mapped = serde_json::Map::new();
+                        mapped.insert(
+                            "type".to_string(),
+                            serde_json::Value::String("input_image".to_string()),
+                        );
+                        if let Some(image_url) = obj.get("image_url") {
+                            mapped.insert("image_url".to_string(), image_url.clone());
+                        } else if let Some(file_id) = obj.get("file_id") {
+                            mapped.insert("file_id".to_string(), file_id.clone());
+                        } else {
+                            return None;
+                        }
+                        if let Some(detail) = obj.get("detail") {
+                            mapped.insert("detail".to_string(), detail.clone());
+                        }
+                        Some(serde_json::Value::Object(mapped))
+                    }
+                    "input_audio" | "audio" => normalize_chat_audio_part(obj),
+                    "input_video_reference" | "input_video" | "video_url" | "video" => {
+                        normalize_chat_video_part(kind, obj)
+                    }
+                    "file" | "input_file" => normalize_chat_file_part(obj),
                     _ => None,
                 }
             })
@@ -803,6 +1203,12 @@ fn adapt_openai_chat_completions_body_to_responses(body: Vec<u8>) -> Result<Vec<
                     .collect(),
             ),
         );
+    }
+    if rewritten
+        .get("input")
+        .is_some_and(value_has_server_video_reference)
+    {
+        ensure_server_video_read_tool(&mut rewritten);
     }
     if let Some(tool_choice) = obj.get("tool_choice") {
         rewritten.insert(
@@ -1554,7 +1960,7 @@ fn resolve_reasoning_source_for_log(
     if api_key_profile_value
         .map(str::trim)
         .is_none_or(str::is_empty)
-        && crate::reasoning_effort::is_ultra_to_max_normalization(client_value, effective_value)
+        && crate::reasoning_effort::is_client_reasoning_effort_normalization(client_value, effective_value)
     {
         return Some("client_request_normalized".to_string());
     }

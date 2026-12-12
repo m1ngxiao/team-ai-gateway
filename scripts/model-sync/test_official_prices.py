@@ -4,7 +4,7 @@ from html import escape
 import json
 import unittest
 
-from official_prices import PricingFormatError, lookup_official_price, parse_official_prices, pricing_component_url
+from official_prices import PricingFormatError, lookup_official_price, parse_official_prices, pricing_component_url, pricing_data_component_url
 
 
 def table(tier, rows):
@@ -87,6 +87,46 @@ class OfficialPricesTests(unittest.TestCase):
         self.assertIsNotNone(price)
         self.assertEqual(price["price_tiers"][1]["min_input_tokens"], 272001)
         self.assertEqual(price["price_tiers"][1]["output_microusd_per_1m"], 60_000_000)
+
+
+
+    def test_split_pricing_data_component_url_and_gpt63_astra_rates(self):
+        html = (
+            '<button role="radio" aria-label="Short: ≤272K input tokens">Short</button>'
+            '<button role="radio" aria-label="Long: &gt;272K input tokens">Long</button>'
+            + table("standard", [["gpt-6.3-astra", 8, 0.4, 10, 40]])
+        )
+        component_url = "https://developers.openai.com/_astro/pricing.Ci7oBHls.js?dpl=test"
+        component_js = 'import{t as f}from"./pricing-data.CPlo4BLI.js?dpl=test";console.log(f);'
+        data_url = pricing_data_component_url(component_js, component_url)
+        self.assertEqual(data_url, "https://developers.openai.com/_astro/pricing-data.CPlo4BLI.js?dpl=test")
+        self.assertIsNone(pricing_data_component_url("var x=1;", component_url))
+
+        data_js = 'var r={standard:{"gpt-6.3-astra":{input:16,cachedInput:.8,cacheWrite:20,output:60}}};'
+        price = lookup_official_price(html, "gpt-6.3-astra", component_js=component_js, pricing_data_js=data_js)
+        self.assertIsNotNone(price)
+        self.assertEqual(price["input_microusd_per_1m"], 8_000_000)
+        self.assertEqual(price["cached_input_microusd_per_1m"], 400_000)
+        self.assertEqual(price["cache_write_microusd_per_1m"], 10_000_000)
+        self.assertEqual(price["output_microusd_per_1m"], 40_000_000)
+        self.assertEqual(len(price["price_tiers"]), 2)
+        self.assertEqual(price["price_tiers"][1]["min_input_tokens"], 272001)
+        self.assertEqual(price["price_tiers"][1]["input_microusd_per_1m"], 16_000_000)
+        self.assertEqual(price["price_tiers"][1]["cached_input_microusd_per_1m"], 800_000)
+        self.assertEqual(price["price_tiers"][1]["cache_write_microusd_per_1m"], 20_000_000)
+        self.assertEqual(price["price_tiers"][1]["output_microusd_per_1m"], 60_000_000)
+
+    def test_pricing_data_component_url_rejects_untrusted_or_multiple_hosts(self):
+        base = "https://developers.openai.com/_astro/pricing.test.js"
+        for bad_js in [
+            'import{t as f}from"https://evil.example/_astro/pricing-data.abc.js";',
+            'import{t as f}from"http://developers.openai.com/_astro/pricing-data.abc.js";',
+            'import{t as f}from"https://developers.openai.com:443/_astro/pricing-data.abc.js";',
+            'import{t as f}from"/other/pricing-data.abc.js";',
+            'import{a}from"./pricing-data.a.js";import{b}from"./pricing-data.b.js";',
+        ]:
+            with self.assertRaises(PricingFormatError):
+                pricing_data_component_url(bad_js, base)
 
 
 if __name__ == "__main__":

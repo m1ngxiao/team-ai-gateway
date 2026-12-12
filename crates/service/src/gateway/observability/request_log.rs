@@ -208,7 +208,7 @@ fn resolve_reasoning_value_source<'a>(
     explicit_source: Option<&'a str>,
 ) -> Option<&'a str> {
     if explicit_source.map(str::trim).is_none_or(str::is_empty)
-        && crate::reasoning_effort::is_ultra_to_max_normalization(client_value, effective_value)
+        && crate::reasoning_effort::is_client_reasoning_effort_normalization(client_value, effective_value)
     {
         return Some("client_request_normalized");
     }

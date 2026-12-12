@@ -1468,7 +1468,7 @@ mod tests {
         assert_eq!(reply.events.len(), 9);
         assert_eq!(reply.client_model.as_deref(), Some("gpt-5.4"));
         assert!(reply.events[8].contains(r#""type":"response.completed""#));
-        assert!(reply.events[4].contains("$480.00"));
+        assert!(reply.events[4].contains("$960.00"));
 
         let normal_ws_frame = r#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#;
         assert!(!is_ws_local_usage_frame(normal_ws_frame));

@@ -144,14 +144,15 @@ fn api_available_model_slugs_preserves_catalog_sort_order() {
     storage.init().expect("init storage");
     let models = api_available_model_slugs(&storage).expect("available models");
 
-    assert_eq!(models.len(), 15);
+    assert_eq!(models.len(), 16);
     assert_eq!(
-        &models[..7],
+        &models[..8],
         [
             "gpt-5.6-sol",
             "gpt-6-astra",
             "gpt-6.1-sol",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-5.6-terra",
             "gpt-6-sol",
             "gpt-6.2-astra"
@@ -169,7 +170,7 @@ fn api_available_model_slugs_does_not_seed_legacy_price_rules() {
     storage.init().expect("init storage");
     let models = api_available_model_slugs(&storage).expect("available models");
 
-    assert_eq!(models.len(), 15);
+    assert_eq!(models.len(), 16);
     assert_eq!(
         storage
             .list_enabled_model_price_rules()

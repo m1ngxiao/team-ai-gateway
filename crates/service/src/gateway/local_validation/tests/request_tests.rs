@@ -1919,3 +1919,48 @@ fn anthropic_model_catalog_accepts_gpt_reserve_alias_when_luna_is_listed() {
     )
     .is_ok());
 }
+
+
+#[test]
+fn chat_completions_multimodal_audio_video_and_file_adapt_to_responses() {
+    let payload = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "analyze media" },
+                    { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } },
+                    { "type": "input_audio", "file_id": "sediment://file_aud_1" },
+                    { "type": "video_url", "video_url": { "file_id": "file_vid_1" } },
+                    { "type": "file", "file": { "file_id": "file_pdf_1", "filename": "spec.pdf" } }
+                ]
+            }
+        ]
+    });
+    let adapted_bytes = adapt_openai_chat_completions_body_to_responses(
+        serde_json::to_vec(&payload).expect("serialize chat payload"),
+    )
+    .expect("adapt chat payload");
+    let adapted: serde_json::Value =
+        serde_json::from_slice(&adapted_bytes).expect("parse adapted responses payload");
+    let content = adapted["input"][0]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 5);
+    assert_eq!(content[0]["type"], "input_text");
+    assert_eq!(content[1]["type"], "input_audio");
+    assert_eq!(content[1]["audio_url"], "data:audio/wav;base64,UklGRg==");
+    assert_eq!(content[2]["type"], "input_audio");
+    assert_eq!(content[2]["file_id"], "file_aud_1");
+    assert_eq!(content[3]["type"], "input_video_reference");
+    assert_eq!(content[3]["execution"], "server");
+    assert_eq!(content[3]["file_id"], "file_vid_1");
+    assert_eq!(content[4]["type"], "input_file");
+    assert_eq!(content[4]["file_id"], "file_pdf_1");
+    assert_eq!(content[4]["filename"], "spec.pdf");
+    let tools = adapted["tools"].as_array().expect("auto video_read tools");
+    assert!(tools
+        .iter()
+        .any(|tool| tool["type"] == "video_read" && tool["execution"] == "server"));
+}

@@ -549,12 +549,22 @@ def synchronize(config, state_dir, *, apply=False, smoke_new=False):
                 candidates.append(row)
         prices = {}
         if candidates or price_backfill_candidates:
-            from official_prices import parse_official_prices, pricing_component_url
+            import official_prices as official_prices_mod
             try:
                 price_raw, _ = fetch(remote, PRICING)
                 price_html = price_raw.decode()
-                component_raw, _ = fetch(remote, pricing_component_url(price_html))
-                prices = parse_official_prices(price_html, component_js=component_raw.decode())
+                component_url = official_prices_mod.pricing_component_url(price_html)
+                component_raw, _ = fetch(remote, component_url)
+                component_js = component_raw.decode()
+                data_url_fn = getattr(official_prices_mod, 'pricing_data_component_url', None)
+                data_url = data_url_fn(component_js, component_url) if data_url_fn else None
+                if data_url:
+                    data_raw, _ = fetch(remote, data_url)
+                    prices = official_prices_mod.parse_official_prices(
+                        price_html, component_js=component_js, pricing_data_js=data_raw.decode()
+                    )
+                else:
+                    prices = official_prices_mod.parse_official_prices(price_html, component_js=component_js)
             except Exception as error:
                 report['pricing_error'] = type(error).__name__
         approved = []

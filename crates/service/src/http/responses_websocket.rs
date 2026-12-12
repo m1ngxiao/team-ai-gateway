@@ -85,6 +85,8 @@ struct WsRequestContext {
 struct PreparedClientFrame {
     text: String,
     input: Value,
+    referenced_file_ids: Vec<String>,
+    required_capabilities: Vec<crate::gateway::account_capabilities::AccountCapability>,
     client_model: Option<String>,
     model: Option<String>,
     prompt_cache_key: Option<String>,
@@ -1255,6 +1257,12 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                             let mut completed_pending = pending_request.take();
                             if let Some(pending) = completed_pending.as_mut() {
                                 if terminal.status_code == 200 {
+                                    for cap in &pending.prepared.required_capabilities {
+                                        crate::gateway::account_capabilities::mark_account_capability_supported(
+                                            upstream.account_id.as_str(),
+                                            *cap,
+                                        );
+                                    }
                                     cache_completed_ws_response(
                                         &mut completed_responses,
                                         &pending.prepared,
@@ -2134,9 +2142,15 @@ fn rewrite_client_frame(
             )
         })?;
 
+    let referenced_file_ids =
+        crate::gateway::file_affinity::extract_referenced_file_ids_from_value(&request.input);
+    let required_capabilities =
+        crate::gateway::account_capabilities::detect_required_capabilities_from_body(text.as_bytes());
     Ok(PreparedClientFrame {
         text,
         input: request.input,
+        referenced_file_ids,
+        required_capabilities,
         client_model: client_model_for_log,
         model: Some(request.model),
         // 中文注释：只把客户端显式缓存键作为 PCK 路由来源；由根 session
@@ -2218,7 +2232,7 @@ fn resolve_ws_reasoning_source_for_log(
     if api_key_profile_value
         .map(str::trim)
         .is_none_or(str::is_empty)
-        && crate::reasoning_effort::is_ultra_to_max_normalization(client_value, effective_value)
+        && crate::reasoning_effort::is_client_reasoning_effort_normalization(client_value, effective_value)
     {
         return Some("client_request_normalized".to_string());
     }
@@ -2403,12 +2417,35 @@ fn ws_collect_routed_candidates(
 ) -> Result<crate::gateway::GatewayRoutedCandidates, WsSessionError> {
     let (route_conversation_id, route_conversation_source) =
         ws_route_binding_for_frame(context, prepared);
-    ws_collect_routed_candidates_for_route(
-        context,
+    let storage = open_storage().ok_or_else(|| {
+        WsSessionError::service_unavailable_bilingual("存储不可用", "storage unavailable")
+    })?;
+    crate::gateway::gateway_collect_routed_candidates_for_ws_with_requirements(
+        &storage,
+        &context.api_key.id,
         prepared.model.as_deref(),
         route_conversation_id.as_deref(),
         route_conversation_source,
+        prepared.referenced_file_ids.as_slice(),
+        prepared.required_capabilities.as_slice(),
     )
+    .map_err(|err| {
+        if err.contains("belong to different upstream accounts") {
+            WsSessionError::new(
+                409,
+                RESPONSES_WS_ERROR_CODE,
+                crate::gateway::bilingual_error(
+                    "同一请求引用的多个 file_id 归属不同上游账号，请在同一会话下重新上传文件",
+                    err,
+                ),
+            )
+        } else {
+            WsSessionError::service_unavailable_bilingual(
+                "读取 WebSocket 账号候选失败",
+                format!("read websocket account candidates failed: {err}"),
+            )
+        }
+    })
 }
 
 fn ws_account_requires_reselection(
@@ -2468,12 +2505,14 @@ async fn connect_upstream_websocket_excluding_accounts(
     })?;
     let (route_conversation_id, route_conversation_source) =
         ws_route_binding_for_frame(context, prepared);
-    let routed = crate::gateway::gateway_collect_routed_candidates_for_ws(
+    let routed = crate::gateway::gateway_collect_routed_candidates_for_ws_with_requirements(
         &storage,
         &context.api_key.id,
         prepared.model.as_deref(),
         route_conversation_id.as_deref(),
         route_conversation_source,
+        prepared.referenced_file_ids.as_slice(),
+        prepared.required_capabilities.as_slice(),
     )?;
     if routed.candidates.is_empty() {
         return Err(WsSessionError::service_unavailable_bilingual(
@@ -3977,7 +4016,22 @@ fn should_attempt_ws_terminal_retry(status_code: u16, forwarded_non_preamble_eve
     status_code != 200 && !forwarded_non_preamble_event
 }
 
+fn detect_ws_terminal_unsupported_capability(
+    terminal: &WsTerminalEvent,
+) -> Option<crate::gateway::account_capabilities::AccountCapability> {
+    terminal.error.as_deref().and_then(|err| {
+        crate::gateway::account_capabilities::detect_unsupported_capability_from_error(
+            terminal.status_code,
+            err,
+        )
+    })
+}
+
 fn apply_ws_terminal_account_follow_up(account_id: &str, terminal: &WsTerminalEvent) {
+    if let Some(cap) = detect_ws_terminal_unsupported_capability(terminal) {
+        crate::gateway::account_capabilities::mark_account_capability_unsupported(account_id, cap);
+        return;
+    }
     if !should_rotate_ws_upstream(terminal.status_code) {
         return;
     }
@@ -4112,7 +4166,8 @@ async fn try_rotate_ws_upstream_after_terminal(
     attempted_account_ids: &mut HashSet<String>,
 ) -> bool {
     let status_code = terminal.status_code;
-    if !should_rotate_ws_upstream(status_code) {
+    let capability_mismatch = detect_ws_terminal_unsupported_capability(terminal);
+    if !should_rotate_ws_upstream(status_code) && capability_mismatch.is_none() {
         return false;
     }
 
@@ -4125,12 +4180,14 @@ async fn try_rotate_ws_upstream_after_terminal(
     };
     let (route_conversation_id, route_conversation_source) =
         ws_route_binding_for_frame(context, prepared);
-    let routed = match crate::gateway::gateway_collect_routed_candidates_for_ws(
+    let routed = match crate::gateway::gateway_collect_routed_candidates_for_ws_with_requirements(
         &storage,
         &context.api_key.id,
         prepared.model.as_deref(),
         route_conversation_id.as_deref(),
         route_conversation_source,
+        prepared.referenced_file_ids.as_slice(),
+        prepared.required_capabilities.as_slice(),
     ) {
         Ok(routed) => routed,
         Err(err) => {

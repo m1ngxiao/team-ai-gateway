@@ -47,6 +47,7 @@ pub(in super::super) fn prepare_request_setup(
     conversation_binding: Option<&ConversationBinding>,
     model_for_log: Option<&str>,
     trace_id: &str,
+    pinned_file_account_id: Option<&str>,
 ) -> UpstreamRequestSetup {
     let upstream_base = super::super::super::resolve_upstream_base_url();
     let upstream_fallback_base =
@@ -116,6 +117,11 @@ pub(in super::super) fn prepare_request_setup(
             );
         }
     }
+    let (route_strategy_for_log, route_source_for_log) = if pinned_file_account_id.is_some() {
+        ("file_id_affinity", "file_binding")
+    } else {
+        (rotation_plan.strategy_label, rotation_plan.source.as_str())
+    };
     let candidate_order = candidates
         .iter()
         .map(|(account, _)| format!("{}#sort={}", account.id, account.sort))
@@ -123,9 +129,9 @@ pub(in super::super) fn prepare_request_setup(
     super::super::super::trace_log::log_candidate_pool(
         trace_id,
         key_id,
-        rotation_plan.strategy_label,
-        rotation_plan.source.as_str(),
-        rotation_plan.strategy_applied,
+        route_strategy_for_log,
+        route_source_for_log,
+        rotation_plan.strategy_applied || pinned_file_account_id.is_some(),
         candidate_order.as_slice(),
     );
 
@@ -150,7 +156,7 @@ pub(in super::super) fn prepare_request_setup(
         has_body_encrypted_content:
             super::super::support::payload_rewrite::body_has_encrypted_content_hint(body.as_ref()),
         conversation_routing,
-        route_strategy_for_log: rotation_plan.strategy_label,
-        route_source_for_log: rotation_plan.source.as_str(),
+        route_strategy_for_log,
+        route_source_for_log,
     }
 }

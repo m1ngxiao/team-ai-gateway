@@ -101,6 +101,13 @@ fn account_scoped_item(value: &Value) -> bool {
         return false;
     };
     map.get("file_id").is_some_and(|value| !value.is_null())
+        || ["audio_url", "image_url", "video_url", "file_url", "uri", "url"]
+            .into_iter()
+            .any(|field| {
+                map.get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|raw| raw.trim().starts_with("sediment://"))
+            })
         || map
             .get("type")
             .and_then(Value::as_str)

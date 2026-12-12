@@ -120,8 +120,8 @@ class Key(ClosedModel):
     quota_limit_tokens: int | None = Field(default=None, gt=0, le=9007199254740991)
     quota_config_known: bool = False
     weekly_used_cents: int = Field(default=0, ge=0, le=9007199254740991)
-    weekly_limit_cents: int = Field(default=48000, ge=0, le=9007199254740991)
-    weekly_remaining_cents: int = Field(default=48000, ge=0, le=9007199254740991)
+    weekly_limit_cents: int = Field(default=96000, ge=0, le=9007199254740991)
+    weekly_remaining_cents: int = Field(default=96000, ge=0, le=9007199254740991)
     weekly_unlimited: bool = False
     next_release_at: int | None = Field(default=None, ge=0)
     next_release_cents: int = Field(default=0, ge=0, le=9007199254740991)
@@ -278,7 +278,7 @@ class TerminalOrigins(ClosedModel):
 
 
 class SnapshotPolicy(ClosedModel):
-    key_weekly_limit_cents: int = Field(default=48000, ge=0, le=9007199254740991)
+    key_weekly_limit_cents: int = Field(default=96000, ge=0, le=9007199254740991)
     key_max_concurrency: int = Field(default=3, ge=1, le=64)
     account_max_inflight: int = Field(default=5, ge=0, le=256)
 

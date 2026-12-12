@@ -2747,3 +2747,87 @@ fn non_matching_endpoint_keeps_non_json_body() {
     let out = apply_request_overrides("/v1/non-standard", body.clone(), None, None, None);
     assert_eq!(out, body);
 }
+
+
+#[test]
+fn persistent_effort_normalizes_to_disabled_and_is_not_clobbered_by_key_override() {
+    let body = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        "reasoning": {"effort": "persistent", "summary": "auto"}
+    });
+    let out = apply_request_overrides(
+        "/v1/responses",
+        serde_json::to_vec(&body).expect("serialize body"),
+        None,
+        Some("high"),
+        Some("https://chatgpt.com/backend-api/codex"),
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out).expect("parse output");
+    assert_eq!(
+        value
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(serde_json::Value::as_str),
+        Some("disabled")
+    );
+
+    let chat_body = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "persistent"
+    });
+    let chat_out = apply_request_overrides(
+        "/v1/chat/completions",
+        serde_json::to_vec(&chat_body).expect("serialize chat body"),
+        None,
+        Some("high"),
+        Some("https://api.openai.com/v1"),
+    );
+    let chat_value: serde_json::Value = serde_json::from_slice(&chat_out).expect("parse chat output");
+    assert_eq!(
+        chat_value
+            .get("reasoning_effort")
+            .and_then(serde_json::Value::as_str),
+        Some("disabled")
+    );
+}
+
+
+#[test]
+fn responses_to_chat_completions_preserves_audio_file_and_video_parts() {
+    let body = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "check media" },
+                    { "type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg==" },
+                    { "type": "input_file", "file_id": "file_123", "filename": "a.pdf" },
+                    { "type": "input_video_reference", "execution": "server", "file_id": "file_vid_9" }
+                ]
+            }
+        ]
+    });
+    let out = apply_request_overrides(
+        "/v1/chat/completions",
+        serde_json::to_vec(&body).expect("serialize"),
+        None,
+        None,
+        Some("https://api.openai.com/v1"),
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out).expect("parse");
+    let parts = value["messages"][0]["content"]
+        .as_array()
+        .expect("multimodal parts");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[1]["type"], "input_audio");
+    assert_eq!(parts[1]["input_audio"]["data"], "UklGRg==");
+    assert_eq!(parts[1]["input_audio"]["format"], "wav");
+    assert_eq!(parts[2]["type"], "file");
+    assert_eq!(parts[2]["file"]["file_id"], "file_123");
+    assert_eq!(parts[3]["type"], "input_video_reference");
+    assert_eq!(parts[3]["file_id"], "file_vid_9");
+}

@@ -178,6 +178,7 @@ mod anchor_fingerprint;
 mod anthropic_context_management;
 mod anthropic_safeguards;
 mod artifacts;
+mod files;
 mod concurrency;
 #[path = "routing/conversation_binding.rs"]
 pub(crate) mod conversation_binding;
@@ -186,6 +187,10 @@ mod cooldown;
 mod error_response;
 #[path = "routing/failover.rs"]
 mod failover;
+#[path = "routing/account_capabilities.rs"]
+pub(crate) mod account_capabilities;
+#[path = "routing/file_affinity.rs"]
+pub(crate) mod file_affinity;
 #[path = "observability/http_bridge/mod.rs"]
 mod http_bridge;
 #[path = "request/incoming_headers.rs"]
@@ -1337,6 +1342,44 @@ pub(crate) fn gateway_collect_routed_candidates_for_ws(
     route_conversation_id: Option<&str>,
     route_conversation_source: Option<conversation_binding::RouteConversationSource>,
 ) -> Result<GatewayRoutedCandidates, String> {
+    gateway_collect_routed_candidates_for_ws_with_files(
+        storage,
+        key_id,
+        model,
+        route_conversation_id,
+        route_conversation_source,
+        &[],
+    )
+}
+
+pub(crate) fn gateway_collect_routed_candidates_for_ws_with_files(
+    storage: &codexmanager_core::storage::Storage,
+    key_id: &str,
+    model: Option<&str>,
+    route_conversation_id: Option<&str>,
+    route_conversation_source: Option<conversation_binding::RouteConversationSource>,
+    referenced_file_ids: &[String],
+) -> Result<GatewayRoutedCandidates, String> {
+    gateway_collect_routed_candidates_for_ws_with_requirements(
+        storage,
+        key_id,
+        model,
+        route_conversation_id,
+        route_conversation_source,
+        referenced_file_ids,
+        &[],
+    )
+}
+
+pub(crate) fn gateway_collect_routed_candidates_for_ws_with_requirements(
+    storage: &codexmanager_core::storage::Storage,
+    key_id: &str,
+    model: Option<&str>,
+    route_conversation_id: Option<&str>,
+    route_conversation_source: Option<conversation_binding::RouteConversationSource>,
+    referenced_file_ids: &[String],
+    required_capabilities: &[account_capabilities::AccountCapability],
+) -> Result<GatewayRoutedCandidates, String> {
     let api_key = storage
         .find_api_key_by_id(key_id)
         .map_err(|err| format!("read api key routing config failed: {err}"))?
@@ -1357,6 +1400,40 @@ pub(crate) fn gateway_collect_routed_candidates_for_ws(
     // a 429/401/403 cooldown is recorded, so the WS pool excludes all cooled-down accounts
     // before routing and failover.
     candidates.retain(|(account, _)| !is_account_in_cooldown(account.id.as_str()));
+
+    let pinned_file_account_id = match file_affinity::resolve_file_affinity_account(
+        storage,
+        api_key.key_hash.as_str(),
+        referenced_file_ids,
+    )? {
+        file_affinity::FileAffinityResolution::None => None,
+        file_affinity::FileAffinityResolution::Conflict { .. } => {
+            return Err(
+                "referenced file_ids belong to different upstream accounts; re-upload within the same session"
+                    .to_string(),
+            );
+        }
+        file_affinity::FileAffinityResolution::BoundAccount(account_id) => {
+            if !file_affinity::pin_candidates_to_file_account(
+                storage,
+                &mut candidates,
+                account_id.as_str(),
+            )? {
+                return Err(
+                    "upstream account owning referenced file_id is unavailable; please re-upload file"
+                        .to_string(),
+                );
+            }
+            Some(account_id)
+        }
+    };
+
+    account_capabilities::filter_candidates_for_capabilities(
+        &mut candidates,
+        required_capabilities,
+        pinned_file_account_id.as_deref(),
+        true,
+    );
 
     let conversation_binding = match route_conversation_id {
         Some(conversation_id) => conversation_binding::load_conversation_binding(
@@ -1417,10 +1494,15 @@ pub(crate) fn gateway_collect_routed_candidates_for_ws(
             log::warn!("event=responses_ws_conversation_claim_failed err={err}");
         }
     }
+    let (route_strategy, route_source) = if pinned_file_account_id.is_some() {
+        ("file_id_affinity", "file_binding")
+    } else {
+        (rotation_plan.strategy_label, rotation_plan.source.as_str())
+    };
     Ok(GatewayRoutedCandidates {
         candidates,
-        route_strategy: rotation_plan.strategy_label,
-        route_source: rotation_plan.source.as_str(),
+        route_strategy,
+        route_source,
         conversation_routing,
     })
 }

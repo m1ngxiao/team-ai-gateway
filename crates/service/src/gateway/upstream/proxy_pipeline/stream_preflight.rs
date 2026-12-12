@@ -23,7 +23,7 @@ fn configured_preflight_wall_clock_timeout() -> Duration {
     let millis = std::env::var(STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_ENV)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map(|ms| ms.clamp(1_000, 60_000))
+        .map(|ms| ms.clamp(1_000, 300_000))
         .unwrap_or(DEFAULT_STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_MS);
     Duration::from_millis(millis)
 }

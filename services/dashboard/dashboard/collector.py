@@ -1130,7 +1130,7 @@ def collect_model_weather(connection, today_ts, week_ts, end, public_models, spe
     return weather[:50]
 
 
-DEFAULT_KEY_WEEKLY_LIMIT_CENTS = 48000
+DEFAULT_KEY_WEEKLY_LIMIT_CENTS = 96000
 DEFAULT_KEY_MAX_CONCURRENCY = 3
 DEFAULT_ACCOUNT_MAX_INFLIGHT = 5
 

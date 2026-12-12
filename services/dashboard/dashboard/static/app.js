@@ -82,8 +82,8 @@ const ERROR_DICTIONARY_REF = [
     meaning: "OpenAI 官方后端处理请求时出现偶发 server_error。",
     action: "外部瞬时波动，通常立即重试一次即可恢复。" },
   { signature: "key_weekly_quota_exhausted", layer: "member_policy", severity: "warn", codes: [429],
-    title: "个人滚动 7 天 $480 额度已满 (429)",
-    meaning: "成员专属 Key 过去 168 小时已计费消耗达到 $480.00 上限。",
+    title: "个人滚动 7 天 $960 额度已满 (429)",
+    meaning: "成员专属 Key 过去 168 小时已计费消耗达到 $960.00 上限。",
     action: "属于个人额度保护，不计入系统异常与净成功率；在概览「个人账户额度舱」查看下一笔账单释放时间。" },
   { signature: "key_concurrency_limit", layer: "member_policy", severity: "info", codes: [429],
     title: "触发单 Key 并发保护上限 (429)",
@@ -382,7 +382,7 @@ function buildSlotPips(activeCount, capacity = 5) {
 
 function defaultWeeklyLimitCents() {
   const raw = snapshot?.policy?.key_weekly_limit_cents;
-  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 48000;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 96000;
 }
 
 function keyMaxConcurrencyOf() {
@@ -1777,7 +1777,7 @@ function renderSpeedView() {
   const catalogEnabled = (snapshot?.model_catalog || [])
     .filter((m) => m.enabled !== false && m.model !== "codex-auto-review")
     .map((m) => m.model);
-  const options = catalogEnabled.length ? catalogEnabled : ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol"];
+  const options = catalogEnabled.length ? catalogEnabled : ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"];
   speedSelect.replaceChildren(
     ...options.map((slug) => {
       const opt = el("option", "", slug);
@@ -2119,7 +2119,7 @@ function buildTerminalPreviewText(selected, nowSec) {
     ].join("\n");
     return { card, statusline };
   }
-  const limitCents = selected ? keyLimitCentsOf(selected) : (defaultWeeklyLimitCents() || 48000);
+  const limitCents = selected ? keyLimitCentsOf(selected) : (defaultWeeklyLimitCents() || 96000);
   const usedCents = selected ? clamp(selected.weekly_used_cents || 0, 0, limitCents) : 5360;
   const remCents = Math.max(0, limitCents - usedCents);
   const pct = limitCents > 0 ? Math.min(100, (usedCents * 100) / limitCents) : 0;

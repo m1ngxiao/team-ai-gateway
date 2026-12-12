@@ -1429,3 +1429,14 @@ data: {"type":"response.metadata","response":{"output":[{"type":"message","conte
         PrefixDecision::Deliver
     );
 }
+
+
+#[test]
+fn configured_preflight_wall_clock_timeout_allows_90s_and_clamps_at_300s() {
+    let _guard = crate::test_env_guard();
+    std::env::set_var(STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_ENV, "90000");
+    assert_eq!(configured_preflight_wall_clock_timeout(), Duration::from_millis(90_000));
+    std::env::set_var(STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_ENV, "999999");
+    assert_eq!(configured_preflight_wall_clock_timeout(), Duration::from_millis(300_000));
+    std::env::remove_var(STREAM_PREFLIGHT_WALL_CLOCK_TIMEOUT_ENV);
+}

@@ -157,6 +157,7 @@ export const EN_MODELS_MESSAGES: MessageCatalog = {
     "Batch assignment completed: {success} succeeded, {failed} failed",
   批量分配路由失败: "Batch route assignment failed",
   模型不存在: "Model does not exist",
+  "我们最强大、最直观的旗舰模型。": "Our most capable and intuitive model.",
   "适合编码与日常工作的高速主力模型。": "Fast, go-to model for coding and everyday work.",
   "适合复杂编码与专业工作的最强旗舰模型。": "Our most capable model for complex coding and professional work.",
   "擅长视觉理解与计算机操作的高效模型。": "Efficient model that excels at visual understanding and computer use.",

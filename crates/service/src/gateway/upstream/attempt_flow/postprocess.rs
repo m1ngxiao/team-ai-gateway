@@ -514,6 +514,59 @@ where
         return PostRetryFlowDecision::Failover;
     }
 
+    if matches!(status.as_u16(), 400 | 422)
+        && super::super::config::is_chatgpt_backend_base(upstream_base)
+    {
+        let buffered = upstream.into_buffered();
+        let (response_body, rebuilt_upstream) = match buffered {
+            Ok(buffered) => buffered,
+            Err(err) => {
+                log::warn!(
+                    "event=gateway_account_capability_error_body_read_failed path={} account_id={} err={}",
+                    path,
+                    account.id,
+                    err
+                );
+                return PostRetryFlowDecision::Terminal {
+                    status_code: 502,
+                    message: err,
+                };
+            }
+        };
+        upstream = rebuilt_upstream;
+        upstream_content_type = upstream.headers().get(reqwest::header::CONTENT_TYPE);
+        upstream_cf_ray = first_header_value(upstream.headers(), "cf-ray");
+        let error_text = String::from_utf8_lossy(response_body.as_ref());
+        if let Some(cap) =
+            crate::gateway::account_capabilities::detect_unsupported_capability_from_error(
+                status.as_u16(),
+                error_text.as_ref(),
+            )
+        {
+            crate::gateway::account_capabilities::mark_account_capability_unsupported(
+                account.id.as_str(),
+                cap,
+            );
+            log::warn!(
+                "event=gateway_account_capability_unsupported path={} account_id={} capability={} has_more_candidates={}",
+                path,
+                account.id,
+                cap.as_str(),
+                has_more_candidates
+            );
+            if has_more_candidates {
+                log_gateway_result(Some(url), status.as_u16(), Some(cap.failover_reason()));
+                return PostRetryFlowDecision::Failover;
+            }
+            log_gateway_result(
+                Some(url),
+                status.as_u16(),
+                Some("upstream account capability unsupported"),
+            );
+            return PostRetryFlowDecision::RespondUpstream(upstream);
+        }
+    }
+
     if status.as_u16() == 401 && !authorization.uses_agent_identity {
         match try_refresh_chatgpt_access_token(storage, upstream_base, account, token) {
             Ok(Some(refreshed_auth_token)) => {

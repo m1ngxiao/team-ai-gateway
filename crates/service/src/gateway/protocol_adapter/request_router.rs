@@ -177,6 +177,12 @@ fn adapt_anthropic_messages_request(
             anthropic_tool_choice_to_responses(obj.get("tool_choice"), &short_name_map),
         );
     }
+    if rewritten
+        .get("input")
+        .is_some_and(responses_value_has_server_video_reference)
+    {
+        ensure_responses_server_video_read_tool(&mut rewritten);
+    }
     rewritten.insert(
         "parallel_tool_calls".to_string(),
         Value::Bool(anthropic_parallel_tool_calls(obj.get("tool_choice"))),
@@ -908,7 +914,18 @@ fn anthropic_messages_to_input(
                         .map(str::trim)
                         .unwrap_or("text");
                     match kind {
-                        "text" | "input_text" | "image" => {
+                        "text"
+                        | "input_text"
+                        | "image"
+                        | "input_image"
+                        | "audio"
+                        | "input_audio"
+                        | "document"
+                        | "file"
+                        | "input_file"
+                        | "video"
+                        | "input_video"
+                        | "input_video_reference" => {
                             if let Some(part) = anthropic_content_block_to_responses(
                                 content_item,
                                 role,
@@ -1051,7 +1068,12 @@ fn anthropic_content_block_to_responses(
                     "text": text,
                 })
             }),
-        "image" => anthropic_image_block_to_responses(block),
+        "image" | "input_image" => anthropic_image_block_to_responses(block),
+        "audio" | "input_audio" => anthropic_audio_block_to_responses(block),
+        "document" | "file" | "input_file" => anthropic_document_block_to_responses(block, role),
+        "video" | "input_video" | "input_video_reference" => {
+            anthropic_video_block_to_responses(kind, block)
+        }
         "tool_use" => {
             anthropic_tool_use_block_to_responses(block, short_name_map, tool_name_restore_map)
         }
@@ -1570,8 +1592,118 @@ fn text_content_type_for_role(role: &str) -> &'static str {
     }
 }
 
+fn strip_sediment_prefix_router(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix("sediment://").unwrap_or(trimmed)
+}
+
+fn normalize_audio_mime_router(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "audio/wav".to_string();
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("audio/") {
+        return lower;
+    }
+    match lower.as_str() {
+        "wav" | "wave" => "audio/wav".to_string(),
+        "mp3" | "mpeg" => "audio/mpeg".to_string(),
+        "m4a" | "mp4" | "aac" => "audio/mp4".to_string(),
+        "webm" => "audio/webm".to_string(),
+        "ogg" | "opus" => "audio/ogg".to_string(),
+        "flac" => "audio/flac".to_string(),
+        "pcm" | "pcm16" | "s16le" => "audio/pcm".to_string(),
+        _ => "audio/wav".to_string(),
+    }
+}
+
+fn responses_value_has_server_video_reference(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("input_video_reference") {
+                let execution = obj
+                    .get("execution")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("server");
+                if execution.eq_ignore_ascii_case("server") {
+                    return true;
+                }
+            }
+            obj.values().any(responses_value_has_server_video_reference)
+        }
+        Value::Array(items) => items.iter().any(responses_value_has_server_video_reference),
+        _ => false,
+    }
+}
+
+fn ensure_responses_server_video_read_tool(rewritten: &mut Map<String, Value>) {
+    let tools = rewritten
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !tools.is_array() {
+        *tools = Value::Array(Vec::new());
+    }
+    if let Some(items) = tools.as_array_mut() {
+        let already_present = items.iter().any(|tool| {
+            tool.as_object()
+                .and_then(|obj| obj.get("type"))
+                .and_then(Value::as_str)
+                == Some("video_read")
+        });
+        if !already_present {
+            items.push(json!({
+                "type": "video_read",
+                "execution": "server"
+            }));
+        }
+    }
+}
+
 fn anthropic_image_block_to_responses(block: &Map<String, Value>) -> Option<Value> {
+    if let Some(image_url) = block
+        .get("image_url")
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        return Some(json!({
+            "type": "input_image",
+            "image_url": image_url,
+        }));
+    }
+    if let Some(file_id) = block
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(strip_sediment_prefix_router)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(json!({
+            "type": "input_image",
+            "file_id": file_id,
+        }));
+    }
     let source = block.get("source")?.as_object()?;
+    if let Some(file_id) = source
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(strip_sediment_prefix_router)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(json!({
+            "type": "input_image",
+            "file_id": file_id,
+        }));
+    }
+    if let Some(url) = source
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        return Some(json!({
+            "type": "input_image",
+            "image_url": url,
+        }));
+    }
     let data = source
         .get("data")
         .or_else(|| source.get("base64"))
@@ -1586,6 +1718,251 @@ fn anthropic_image_block_to_responses(block: &Map<String, Value>) -> Option<Valu
     Some(json!({
         "type": "input_image",
         "image_url": format!("data:{mime};base64,{data}"),
+    }))
+}
+
+fn anthropic_audio_block_to_responses(block: &Map<String, Value>) -> Option<Value> {
+    if let Some(file_id) = block
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(strip_sediment_prefix_router)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(json!({
+            "type": "input_audio",
+            "file_id": file_id,
+        }));
+    }
+    if let Some(audio_url) = block
+        .get("audio_url")
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        let mut mapped = Map::new();
+        mapped.insert("type".to_string(), Value::String("input_audio".to_string()));
+        mapped.insert("audio_url".to_string(), Value::String(audio_url));
+        if let Some(format) = block.get("format").filter(|value| value.is_object()) {
+            mapped.insert("format".to_string(), format.clone());
+        }
+        return Some(Value::Object(mapped));
+    }
+    let source = block
+        .get("source")
+        .or_else(|| block.get("input_audio"))
+        .or_else(|| block.get("audio"))
+        .and_then(Value::as_object)
+        .unwrap_or(block);
+    if let Some(file_id) = source
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(strip_sediment_prefix_router)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(json!({
+            "type": "input_audio",
+            "file_id": file_id,
+        }));
+    }
+    if let Some(url) = source
+        .get("url")
+        .or_else(|| source.get("audio_url"))
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        return Some(json!({
+            "type": "input_audio",
+            "audio_url": url,
+        }));
+    }
+    let data = source
+        .get("data")
+        .or_else(|| source.get("base64"))
+        .and_then(Value::as_str)
+        .and_then(normalize_text)?;
+    let mime = normalize_audio_mime_router(
+        source
+            .get("media_type")
+            .or_else(|| source.get("mime_type"))
+            .or_else(|| source.get("format"))
+            .and_then(Value::as_str),
+    );
+    let audio_url = if data.starts_with("data:")
+        || data.starts_with("http://")
+        || data.starts_with("https://")
+        || data.starts_with("sediment://")
+    {
+        data
+    } else {
+        format!("data:{mime};base64,{data}")
+    };
+    let mut mapped = Map::new();
+    mapped.insert("type".to_string(), Value::String("input_audio".to_string()));
+    mapped.insert("audio_url".to_string(), Value::String(audio_url));
+    if mime == "audio/pcm" {
+        let sample_rate = source
+            .get("sample_rate")
+            .and_then(Value::as_u64)
+            .unwrap_or(16_000);
+        mapped.insert(
+            "format".to_string(),
+            json!({
+                "type": "audio/pcm",
+                "sample_rate": sample_rate,
+            }),
+        );
+    }
+    Some(Value::Object(mapped))
+}
+
+fn anthropic_document_block_to_responses(
+    block: &Map<String, Value>,
+    role: &str,
+) -> Option<Value> {
+    let source = block
+        .get("source")
+        .or_else(|| block.get("file"))
+        .and_then(Value::as_object)
+        .unwrap_or(block);
+    let source_type = source
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if source_type == "text" {
+        let text = source
+            .get("data")
+            .or_else(|| source.get("text"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_text_verbatim)?;
+        return Some(json!({
+            "type": text_content_type_for_role(role),
+            "text": text,
+        }));
+    }
+    let mut mapped = Map::new();
+    mapped.insert("type".to_string(), Value::String("input_file".to_string()));
+    let mut has_locator = false;
+    if let Some(file_id) = source
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(strip_sediment_prefix_router)
+        .filter(|value| !value.is_empty())
+    {
+        mapped.insert("file_id".to_string(), Value::String(file_id.to_string()));
+        has_locator = true;
+    }
+    if let Some(file_url) = source
+        .get("file_url")
+        .or_else(|| source.get("url"))
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        mapped.insert("file_url".to_string(), Value::String(file_url));
+        has_locator = true;
+    }
+    if let Some(file_data) = source
+        .get("file_data")
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        mapped.insert("file_data".to_string(), Value::String(file_data));
+        has_locator = true;
+    } else if let Some(data) = source
+        .get("data")
+        .or_else(|| source.get("base64"))
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        let mime = source
+            .get("media_type")
+            .or_else(|| source.get("mime_type"))
+            .and_then(Value::as_str)
+            .and_then(normalize_text)
+            .unwrap_or_else(|| "application/pdf".to_string());
+        let encoded = if data.starts_with("data:") {
+            data
+        } else {
+            format!("data:{mime};base64,{data}")
+        };
+        mapped.insert("file_data".to_string(), Value::String(encoded));
+        has_locator = true;
+    }
+    if !has_locator {
+        return None;
+    }
+    if let Some(filename) = source
+        .get("filename")
+        .or_else(|| source.get("file_name"))
+        .or_else(|| block.get("filename"))
+        .or_else(|| block.get("title"))
+        .and_then(Value::as_str)
+        .and_then(normalize_text)
+    {
+        mapped.insert("filename".to_string(), Value::String(filename));
+    }
+    if let Some(detail) = source
+        .get("detail")
+        .or_else(|| block.get("detail"))
+        .filter(|value| !value.is_null())
+    {
+        mapped.insert("detail".to_string(), detail.clone());
+    }
+    Some(Value::Object(mapped))
+}
+
+fn anthropic_video_block_to_responses(
+    kind: &str,
+    block: &Map<String, Value>,
+) -> Option<Value> {
+    let source = block
+        .get("source")
+        .or_else(|| block.get("video_url"))
+        .or_else(|| block.get("video"))
+        .and_then(Value::as_object);
+    let execution = block
+        .get("execution")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            source
+                .and_then(|s| s.get("execution"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("server");
+    let url = block
+        .get("video_url")
+        .and_then(Value::as_str)
+        .or_else(|| source.and_then(|s| s.get("url")).and_then(Value::as_str))
+        .or_else(|| block.get("url").and_then(Value::as_str))
+        .and_then(normalize_text);
+    let file_id = block
+        .get("file_id")
+        .and_then(Value::as_str)
+        .or_else(|| source.and_then(|s| s.get("file_id")).and_then(Value::as_str))
+        .map(strip_sediment_prefix_router)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            url.as_deref()
+                .and_then(|u| u.strip_prefix("sediment://"))
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(file_id) = file_id {
+        return Some(json!({
+            "type": "input_video_reference",
+            "execution": execution,
+            "file_id": file_id,
+        }));
+    }
+    if kind == "input_video_reference" {
+        return Some(Value::Object(block.clone()));
+    }
+    let url = url?;
+    Some(json!({
+        "type": "input_video",
+        "video_url": url,
     }))
 }
 

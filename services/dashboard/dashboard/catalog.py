@@ -7,6 +7,7 @@ import sqlite3
 from .account_details import positive_int
 
 OFFICIAL_RELEASE_DATES = {
+    "gpt-6.3-astra": "2026-12-11",
     "gpt-6.2-sol": "2026-11-17",
     "gpt-6.2-astra": "2026-11-17",
     "gpt-6.1-terra": "2026-10-26",
@@ -22,6 +23,7 @@ OFFICIAL_RELEASE_DATES = {
 
 # Translate the known source copy, not arbitrary changed descriptions by slug.
 DESCRIPTION_ZH = {
+    "Our most capable and intuitive model.": "我们最强大、最直观的旗舰模型。",
     "Fast, go-to model for coding and everyday work.": "适合编码与日常工作的高速主力模型。",
     "Our most capable model for complex coding and professional work.": "适合复杂编码与专业工作的最强旗舰模型。",
     "Efficient model that excels at visual understanding and computer use.": "擅长视觉理解与计算机操作的高效模型。",

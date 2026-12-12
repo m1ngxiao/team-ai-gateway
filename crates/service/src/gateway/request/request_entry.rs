@@ -51,6 +51,11 @@ pub(crate) fn handle_gateway_request(mut request: Request) -> Result<(), String>
         None => return Ok(()),
     };
 
+    request = match crate::gateway::files::handle_request(request)? {
+        Some(request) => request,
+        None => return Ok(()),
+    };
+
     let _request_guard = super::begin_gateway_request();
     let trace_id = super::trace_log::next_trace_id();
     let request_path_for_log = super::normalize_models_path(request.url());

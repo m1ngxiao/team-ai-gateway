@@ -104,6 +104,25 @@ def pricing_component_url(html: str) -> str:
     return url
 
 
+def pricing_data_component_url(component_js: str, component_url: str = PRICING_URL) -> str | None:
+    """Return the official pricing-data JS chunk imported by pricing.<hash>.js, if any."""
+    matches = set(re.findall(r"""\bfrom\s*["']([^"']*pricing-data\.[^"']+\.js(?:\?[^"']*)?)["']""", component_js))
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise PricingFormatError("Expected at most one official pricing-data component URL")
+    url = urljoin(component_url, next(iter(matches)))
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != "developers.openai.com"
+        or parsed.port is not None
+        or not re.fullmatch(r"/_astro/pricing-data\.[A-Za-z0-9_-]+\.js", parsed.path)
+    ):
+        raise PricingFormatError("Pricing data component URL is outside the official asset path")
+    return url
+
+
 class _LiteralReader:
     """A tiny non-executing parser for the official component's price literals."""
     number = re.compile(r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
@@ -171,6 +190,20 @@ class _LiteralReader:
         return Decimal(match.group())
 
 
+def _extract_js_threshold(component_js: str) -> int | None:
+    thresholds = []
+    for key, comparison in [("shortContextTokens", "≤"), ("longContextTokens", ">")]:
+        pattern = rf"\b{key}\s*:\s*\{{\s*label\s*:\s*([`\"']){comparison}([0-9]+(?:\.[0-9]+)?)([KM]?) input tokens\1\s*\}}"
+        matches = list(re.finditer(pattern, component_js))
+        if len(matches) != 1:
+            return None
+        amount = Decimal(matches[0].group(2)) * {"": 1, "K": 1000, "M": 1_000_000}[matches[0].group(3)]
+        if amount <= 0 or amount != amount.to_integral_value():
+            return None
+        thresholds.append(int(amount))
+    return thresholds[0] + 1 if thresholds[0] == thresholds[1] else None
+
+
 def _long_context_prices(component_js: str) -> tuple[dict[str, Any], int | None]:
     candidates = []
     for match in re.finditer(r"\bstandard\s*:\s*(\{)", component_js):
@@ -184,17 +217,7 @@ def _long_context_prices(component_js: str) -> tuple[dict[str, Any], int | None]
             candidates.append(value)
     if len(candidates) != 1:
         raise PricingFormatError("Expected one complete standard long-context price map")
-    thresholds = []
-    for key, comparison in [("shortContextTokens", "≤"), ("longContextTokens", ">")]:
-        pattern = rf"\b{key}\s*:\s*\{{\s*label\s*:\s*([`\"']){comparison}([0-9]+(?:\.[0-9]+)?)([KM]?) input tokens\1\s*\}}"
-        matches = list(re.finditer(pattern, component_js))
-        if len(matches) != 1:
-            return candidates[0], None
-        amount = Decimal(matches[0].group(2)) * {"": 1, "K": 1000, "M": 1_000_000}[matches[0].group(3)]
-        if amount <= 0 or amount != amount.to_integral_value():
-            return candidates[0], None
-        thresholds.append(int(amount))
-    return candidates[0], thresholds[0] + 1 if thresholds[0] == thresholds[1] else None
+    return candidates[0], _extract_js_threshold(component_js)
 
 
 def _microusd(value: Any, *, optional: bool = False) -> int | None:
@@ -214,7 +237,7 @@ def _microusd(value: Any, *, optional: bool = False) -> int | None:
         raise PricingFormatError("Invalid USD rate") from error
 
 
-def parse_official_prices(html: str, component_js: str | None = None) -> dict[str, dict[str, Any]]:
+def parse_official_prices(html: str, component_js: str | None = None, pricing_data_js: str | None = None) -> dict[str, dict[str, Any]]:
     """Return exact-slug standard base prices from real official HTML.
 
     Unknown models and rows with incomplete/changed formats are absent. Raises
@@ -230,9 +253,19 @@ def parse_official_prices(html: str, component_js: str | None = None) -> dict[st
     page.close()
     if page.standard_tables != 1 or not page.standard_rows:
         raise PricingFormatError("Expected exactly one standard text-token pricing table")
-    long_prices, threshold = _long_context_prices(component_js) if component_js is not None else ({}, None)
-    if component_js is not None and threshold is None and "shortContextTokens" not in component_js and "longContextTokens" not in component_js:
-        threshold = page.context_threshold
+    if pricing_data_js is not None:
+        long_prices, threshold = _long_context_prices(pricing_data_js)
+        if threshold is None and component_js is not None:
+            threshold = _extract_js_threshold(component_js)
+        combined_js = (component_js or "") + "\n" + pricing_data_js
+        if threshold is None and "shortContextTokens" not in combined_js and "longContextTokens" not in combined_js:
+            threshold = page.context_threshold
+    elif component_js is not None:
+        long_prices, threshold = _long_context_prices(component_js)
+        if threshold is None and "shortContextTokens" not in component_js and "longContextTokens" not in component_js:
+            threshold = page.context_threshold
+    else:
+        long_prices, threshold = {}, None
 
     prices: dict[str, dict[str, Any]] = {}
     conflicts: set[str] = set()
@@ -262,7 +295,7 @@ def parse_official_prices(html: str, component_js: str | None = None) -> dict[st
         }
         rate_fields = ["input_microusd_per_1m", "cached_input_microusd_per_1m", "cache_write_microusd_per_1m", "output_microusd_per_1m"]
         tiers = [{"min_input_tokens": 0, **{key: price[key] for key in rate_fields}}]
-        if component_js is None and (len(row) == 5 or row[0] != slug):
+        if component_js is None and pricing_data_js is None and (len(row) == 5 or row[0] != slug):
             continue
         if slug in long_prices:
             rates = long_prices[slug]
@@ -292,6 +325,6 @@ def parse_official_prices(html: str, component_js: str | None = None) -> dict[st
     return prices
 
 
-def lookup_official_price(html: str, slug: str, component_js: str | None = None) -> dict[str, Any] | None:
+def lookup_official_price(html: str, slug: str, component_js: str | None = None, pricing_data_js: str | None = None) -> dict[str, Any] | None:
     """Return the published price for an exact model slug, or None if unknown."""
-    return parse_official_prices(html, component_js).get(slug)
+    return parse_official_prices(html, component_js, pricing_data_js=pricing_data_js).get(slug)

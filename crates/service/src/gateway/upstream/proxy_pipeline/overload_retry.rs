@@ -59,7 +59,7 @@ impl OverloadRetryBudget {
 
 /// Enables best-effort migration of requests that contain account-scoped
 /// history. Backup attempts are rebased to stateless input before sending.
-pub(super) fn aggressive_retry_enabled() -> bool {
+pub(in super::super) fn aggressive_retry_enabled() -> bool {
     std::env::var(AGGRESSIVE_RETRY_ENV)
         .map(|value| {
             matches!(
@@ -92,7 +92,7 @@ pub(super) fn retry_delay(
 /// Account-scoped stored/compacted history cannot be migrated without reconstructing
 /// it. Server-executed tools may have side effects even before we see an output event.
 /// Keep those requests on the existing path instead of silently discarding context.
-pub(super) fn request_is_portable(body: &[u8]) -> bool {
+pub(in super::super) fn request_is_portable(body: &[u8]) -> bool {
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
@@ -118,6 +118,14 @@ fn has_account_scoped_context(value: &Value) -> bool {
         Value::Object(object) => {
             object.contains_key("encrypted_content")
                 || object.get("file_id").is_some_and(|value| !value.is_null())
+                || ["audio_url", "image_url", "video_url", "file_url", "uri", "url"]
+                    .into_iter()
+                    .any(|field| {
+                        object
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|raw| raw.trim().starts_with("sediment://"))
+                    })
                 || object
                     .get("type")
                     .and_then(Value::as_str)

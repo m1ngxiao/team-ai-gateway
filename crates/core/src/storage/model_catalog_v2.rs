@@ -21,6 +21,8 @@ const GPT6_NEW_MODELS_MIGRATION_VERSION: &str = "138_model_catalog_gpt61_sol_gpt
 const GPT6_NEW_MODELS_MIGRATION_REVISION: i64 = 10;
 const GPT62_MODELS_MIGRATION_VERSION: &str = "141_model_catalog_gpt62_astra_sol_gpt61_terra";
 const GPT62_MODELS_MIGRATION_REVISION: i64 = 11;
+const GPT63_ASTRA_MIGRATION_VERSION: &str = "144_model_catalog_gpt63_astra";
+const GPT63_ASTRA_MIGRATION_REVISION: i64 = 12;
 const GPT56_METADATA_FIX_MIGRATION_VERSION: &str = "132_model_catalog_gpt56_metadata_fix";
 const GPT56_METADATA_FIX_CONTEXT_WINDOW: i64 = 272_000;
 const GPT56_METADATA_FIX_MAX_CONTEXT_WINDOW: i64 = 872_000;
@@ -41,6 +43,9 @@ const GPT62_ASTRA_PRICE_SOURCE: &str =
 const GPT61_TERRA_SLUG: &str = "gpt-6.1-terra";
 const GPT61_TERRA_PRICE_SOURCE: &str =
     "https://developers.openai.com/api/docs/models/gpt-6.1-terra";
+const GPT63_ASTRA_SLUG: &str = "gpt-6.3-astra";
+const GPT63_ASTRA_PRICE_SOURCE: &str =
+    "https://developers.openai.com/api/docs/models/gpt-6.3-astra";
 #[cfg(test)]
 const GPT_IMAGE_2_PRICE_SOURCE: &str =
     "https://developers.openai.com/api/docs/pricing#image-generation";
@@ -54,6 +59,7 @@ const TOLERATED_CUSTOM_SEED_COLLISIONS: &[&str] = &[
     GPT62_SOL_SLUG,
     GPT62_ASTRA_SLUG,
     GPT61_TERRA_SLUG,
+    GPT63_ASTRA_SLUG,
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -374,6 +380,22 @@ fn gpt62_models_migration_fixture() -> BuiltinCatalogFixture {
             .expect("new GPT-6.2/6.1 model must appear exactly once in the fixture");
         assert_eq!(model.price_source.as_deref(), Some(price_source));
     }
+    fixture
+}
+
+fn gpt63_astra_migration_fixture() -> BuiltinCatalogFixture {
+    let fixture: BuiltinCatalogFixture = serde_json::from_str(include_str!(
+        "../../seeds/model_catalog_gpt63_astra_v12.json"
+    ))
+    .expect("GPT-6.3 Astra migration fixture must be valid");
+    assert_eq!(
+        fixture.revision, GPT63_ASTRA_MIGRATION_REVISION,
+        "GPT-6.3 Astra migration fixture revision must remain frozen"
+    );
+    assert_eq!(fixture.models.len(), 1);
+    let model = &fixture.models[0];
+    assert!(model.slug.eq_ignore_ascii_case(GPT63_ASTRA_SLUG));
+    assert_eq!(model.price_source.as_deref(), Some(GPT63_ASTRA_PRICE_SOURCE));
     fixture
 }
 
@@ -2261,7 +2283,7 @@ impl Storage {
                         && effective_catalog_revision <= fixture.revision =>
                 {
                     tx.execute(
-                        "UPDATE models SET origin='builtin',builtin_revision=0 WHERE id=?1",
+                        "UPDATE models SET origin='builtin',builtin_revision=1 WHERE id=?1",
                         [id.as_str()],
                     )?;
                     replace_unedited_builtin_seed(&self.conn, fixture.revision, seed, now)?;
@@ -2326,6 +2348,138 @@ impl Storage {
         tx.commit()?;
         if let Some(migrations) = self.applied_migrations.borrow_mut().as_mut() {
             migrations.insert(GPT62_MODELS_MIGRATION_VERSION.to_string());
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_model_catalog_gpt63_astra_migration(&self) -> Result<()> {
+        if self.has_migration(GPT63_ASTRA_MIGRATION_VERSION)? {
+            return Ok(());
+        }
+
+        let fixture = gpt63_astra_migration_fixture();
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_ts();
+        let stored_catalog_revision = tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM model_catalog_v2_meta
+                 WHERE key='builtin_revision'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let max_unedited_builtin_revision = tx.query_row(
+            "SELECT COALESCE(MAX(builtin_revision),0) FROM models
+             WHERE origin='builtin' AND user_edited=0",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let effective_catalog_revision = stored_catalog_revision.max(max_unedited_builtin_revision);
+
+        for seed in &fixture.models {
+            let state = tx
+                .query_row(
+                    "SELECT m.id,m.origin,m.user_edited,m.builtin_revision,
+                            COALESCE(p.price_status,'missing')
+                     FROM models m
+                     LEFT JOIN model_prices p ON p.model_id=m.id
+                     WHERE m.slug=?1 COLLATE NOCASE",
+                    [seed.slug.as_str()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            match state.as_ref() {
+                None if effective_catalog_revision <= fixture.revision => {
+                    insert_seed(&self.conn, &fixture, seed, now)?;
+                }
+                Some((_, origin, user_edited, revision, _))
+                    if origin == "builtin"
+                        && !user_edited
+                        && revision.unwrap_or_default() <= fixture.revision =>
+                {
+                    replace_unedited_builtin_seed(&self.conn, fixture.revision, seed, now)?;
+                }
+                Some((id, origin, user_edited, _, price_status))
+                    if origin == "custom"
+                        && !user_edited
+                        && price_status == "missing"
+                        && effective_catalog_revision <= fixture.revision =>
+                {
+                    tx.execute(
+                        "UPDATE models SET origin='builtin',builtin_revision=1 WHERE id=?1",
+                        [id.as_str()],
+                    )?;
+                    replace_unedited_builtin_seed(&self.conn, fixture.revision, seed, now)?;
+                }
+                _ => {}
+            }
+        }
+
+        if effective_catalog_revision <= fixture.revision {
+            tx.execute(
+                "INSERT INTO model_catalog_v2_meta(key,value) VALUES('builtin_revision',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [fixture.revision.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO model_catalog_v2_meta(key,value) VALUES('fixture_sha256',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [fixture.source_sha256.as_str()],
+            )?;
+        } else if stored_catalog_revision < effective_catalog_revision {
+            tx.execute(
+                "INSERT INTO model_catalog_v2_meta(key,value) VALUES('builtin_revision',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [effective_catalog_revision.to_string()],
+            )?;
+        }
+        tx.execute_batch(include_str!(
+            "../../migrations/144_model_catalog_gpt63_astra.sql"
+        ))?;
+
+        for seed in &fixture.models {
+            let migrated = get_managed_model_v2_with_conn(&self.conn, &seed.slug)?;
+            match migrated.as_ref() {
+                Some(model) if model.origin == "builtin" && !model.user_edited => {
+                    let revision = model.builtin_revision.unwrap_or_default();
+                    if revision < fixture.revision
+                        || (revision == fixture.revision
+                            && !seeded_builtin_matches(model, fixture.revision, seed))
+                    {
+                        return Err(rusqlite::Error::SqliteFailure(
+                            (),
+                            Some(format!(
+                                "{} catalog migration smoke check failed",
+                                seed.slug
+                            )),
+                        ));
+                    }
+                }
+                None if effective_catalog_revision <= fixture.revision => {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+                _ => {}
+            }
+        }
+        if effective_catalog_revision <= fixture.revision {
+            migration_smoke_for_fixture(&self.conn, &fixture)?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES(?1,?2)",
+            params![GPT63_ASTRA_MIGRATION_VERSION, now],
+        )?;
+        tx.commit()?;
+        if let Some(migrations) = self.applied_migrations.borrow_mut().as_mut() {
+            migrations.insert(GPT63_ASTRA_MIGRATION_VERSION.to_string());
         }
         Ok(())
     }
@@ -3362,8 +3516,8 @@ mod tests {
         let storage = storage();
         let all = storage.list_managed_models_v2(true).expect("list all");
         let visible = storage.list_api_models_v2().expect("list visible");
-        assert_eq!(all.len(), 16);
-        assert_eq!(visible.len(), 15);
+        assert_eq!(all.len(), 17);
+        assert_eq!(visible.len(), 16);
         assert_eq!(
             all.iter()
                 .filter(|model| model.price.price_status == "missing")
@@ -3688,6 +3842,13 @@ mod tests {
         storage
             .conn
             .execute(
+"UPDATE models SET builtin_revision=8 WHERE origin='builtin' AND COALESCE(builtin_revision,0)>8",
+                [],
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
                 "UPDATE model_catalog_v2_meta SET value='8' WHERE key='builtin_revision'",
                 [],
             )
@@ -3763,6 +3924,13 @@ mod tests {
             .execute(
                 "DELETE FROM schema_migrations WHERE version=?1",
                 [GPT6_NEW_MODELS_MIGRATION_VERSION],
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
+"UPDATE models SET builtin_revision=9 WHERE origin='builtin' AND COALESCE(builtin_revision,0)>9",
+                [],
             )
             .unwrap();
         storage
@@ -4029,7 +4197,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(revision, "11");
+        assert_eq!(revision, "12");
     }
 
     #[test]
@@ -4780,7 +4948,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(revision, "11");
+        assert_eq!(revision, "12");
         let source_sha256: String = storage
             .conn
             .query_row(
@@ -4829,7 +4997,7 @@ mod tests {
         storage
             .conn
             .execute(
-                "DELETE FROM models WHERE slug IN (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "DELETE FROM models WHERE slug IN (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     GPT6_ASTRA_SLUG,
                     "gpt-5.6-sol",
@@ -4838,7 +5006,8 @@ mod tests {
                     GPT6_LUNA_SLUG,
                     GPT62_SOL_SLUG,
                     GPT62_ASTRA_SLUG,
-                    GPT61_TERRA_SLUG
+                    GPT61_TERRA_SLUG,
+                    GPT63_ASTRA_SLUG
                 ],
             )
             .unwrap();
@@ -5838,6 +6007,13 @@ mod tests {
         storage
             .conn
             .execute(
+                "UPDATE models SET builtin_revision=10 WHERE origin='builtin' AND COALESCE(builtin_revision,0)>10",
+                [],
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
                 "UPDATE model_catalog_v2_meta SET value='10' WHERE key='builtin_revision'",
                 [],
             )
@@ -5864,6 +6040,105 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revision, "11");
+    }
+
+    #[test]
+    fn gpt63_astra_fixture_is_frozen_and_omits_prompt_fields() {
+        let raw = include_str!("../../seeds/model_catalog_gpt63_astra_v12.json");
+        let value: Value = serde_json::from_str(raw).expect("parse v12 fixture");
+        assert_eq!(value["revision"], GPT63_ASTRA_MIGRATION_REVISION);
+        assert_eq!(value["models"].as_array().map(Vec::len), Some(1));
+        assert!(!raw.contains("base_instructions"));
+        assert!(!raw.contains("instructions_template"));
+        assert!(!raw.contains("instructions_text"));
+        let digest =
+            Sha256::digest(serde_json::to_vec(&value["models"]).expect("serialize v12 models"));
+        let computed = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(value["source_sha256"], computed);
+        let fixture = gpt63_astra_migration_fixture();
+        assert_eq!(fixture.models[0].slug, GPT63_ASTRA_SLUG);
+    }
+
+    #[test]
+    fn gpt63_astra_migration_seeds_upgrades_unpriced_custom_and_is_idempotent() {
+        let storage = storage();
+        storage
+            .conn
+            .execute("DELETE FROM models WHERE slug=?1", [GPT63_ASTRA_SLUG])
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "DELETE FROM schema_migrations WHERE version=?1",
+                [GPT63_ASTRA_MIGRATION_VERSION],
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "UPDATE model_catalog_v2_meta SET value='11' WHERE key='builtin_revision'",
+                [],
+            )
+            .unwrap();
+        // Simulate auto-synced unpriced custom row before migration runs.
+        let now = now_ts();
+        let custom_id = "custom:00fe3633a3b5916d9b083808";
+        storage
+            .conn
+            .execute(
+                "INSERT INTO models(id,slug,display_name,description,provider,origin,enabled,supported_in_api,visibility,sort_order,capabilities_json,instructions_mode,user_edited,created_at,updated_at,fast_policy)
+                 VALUES(?1,?2,'GPT-6.3-Astra','Our most capable and intuitive model.','OpenAI','custom',1,1,'list',1,'{}','passthrough',0,?3,?3,'passthrough')",
+                params![custom_id, GPT63_ASTRA_SLUG, now],
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO model_prices(model_id,currency,price_status,created_at,updated_at)
+                 VALUES(?1,'USD','missing',?2,?2)",
+                params![custom_id, now],
+            )
+            .unwrap();
+        storage.applied_migrations.borrow_mut().take();
+
+        storage
+            .apply_model_catalog_gpt63_astra_migration()
+            .unwrap();
+        let fixture = gpt63_astra_migration_fixture();
+        let model = storage
+            .get_managed_model_v2(GPT63_ASTRA_SLUG)
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.id, custom_id);
+        assert_eq!(model.origin, "builtin");
+        assert!(seeded_builtin_matches(&model, fixture.revision, &fixture.models[0]));
+        assert_eq!(model.price.price_status, "official");
+        assert_eq!(model.price.input_microusd_per_1m, Some(8_000_000));
+        assert_eq!(model.price.cached_input_microusd_per_1m, Some(400_000));
+        assert_eq!(model.price.cache_write_microusd_per_1m, Some(10_000_000));
+        assert_eq!(model.price.output_microusd_per_1m, Some(40_000_000));
+        assert_eq!(model.price_tiers.len(), 2);
+        assert_eq!(model.price_tiers[1].min_input_tokens, 272_001);
+        assert_eq!(model.price_tiers[1].input_microusd_per_1m, 16_000_000);
+        assert_eq!(model.price_tiers[1].cached_input_microusd_per_1m, 800_000);
+        assert_eq!(model.price_tiers[1].cache_write_microusd_per_1m, Some(20_000_000));
+        assert_eq!(model.price_tiers[1].output_microusd_per_1m, 60_000_000);
+
+        storage
+            .apply_model_catalog_gpt63_astra_migration()
+            .unwrap();
+        let revision: String = storage
+            .conn
+            .query_row(
+                "SELECT value FROM model_catalog_v2_meta WHERE key='builtin_revision'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, "12");
     }
 
     #[test]

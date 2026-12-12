@@ -132,8 +132,8 @@ export default function QuotaPage() {
                   accountLimit: usd(data.accountLimitCents),
                 })
               : t("每 Key 默认滚动 7 天 {keyLimit}；每账号自然周 {accountLimit}。单 Key 可在「平台密钥」单独设为无限制或自定义上限。", {
-                  keyLimit: usd(data?.keyLimitCents ?? 48000),
-                  accountLimit: usd(data?.accountLimitCents ?? 120000),
+                  keyLimit: usd(data?.keyLimitCents ?? 96000),
+                  accountLimit: usd(data?.accountLimitCents ?? 240000),
                 })}
           </p>
         </div>

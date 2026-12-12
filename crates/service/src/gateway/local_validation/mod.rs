@@ -339,7 +339,7 @@ mod tests {
                 output_tokens: Some(500),
                 total_tokens: Some(1_500),
                 reasoning_output_tokens: Some(0),
-                estimated_cost_usd: Some(500.0),
+                estimated_cost_usd: Some((codexmanager_core::storage::DEFAULT_KEY_WEEKLY_LIMIT_CENTS as f64 / 100.0) + 20.0),
                 created_at: now - 60,
             })
             .expect("insert quota exhausting token stat");
@@ -423,7 +423,7 @@ mod tests {
                 output_tokens: Some(500),
                 total_tokens: Some(1_500),
                 reasoning_output_tokens: Some(0),
-                estimated_cost_usd: Some(500.0),
+                estimated_cost_usd: Some((codexmanager_core::storage::DEFAULT_KEY_WEEKLY_LIMIT_CENTS as f64 / 100.0) + 20.0),
                 created_at: now - 60,
             })
             .expect("insert quota exhausting token stat");

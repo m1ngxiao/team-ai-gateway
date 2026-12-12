@@ -483,6 +483,8 @@ pub(in super::super) fn execute_candidate_sequence(
     let mut last_attempt_url = None;
     let mut last_attempt_error = None;
     let mut force_strip_session_affinity_after_challenge = false;
+    let required_capabilities =
+        crate::gateway::account_capabilities::detect_required_capabilities_from_body(body.as_ref());
     let account_model_override = account_model_override_for_request(storage, model_for_log);
     let usage_snapshots = usage_snapshots_for_candidate_plans(storage, &candidates);
     let dynamic_enabled =
@@ -942,6 +944,9 @@ pub(in super::super) fn execute_candidate_sequence(
         // account instead of repeatedly hammering the current one.
         if matches!(decision, CandidateUpstreamDecision::Failover)
             && !overload_budget.used()
+            && !crate::gateway::account_capabilities::is_account_capability_failover_error(
+                attempt_trace.last_attempt_error.as_deref(),
+            )
             && !(has_more_candidates
                 && is_connect_or_headers_timeout_failover_error(
                     attempt_trace.last_attempt_error.as_deref(),
@@ -1286,6 +1291,14 @@ pub(in super::super) fn execute_candidate_sequence(
                     context_enrichment.clone(),
                 )? {
                     FinalizeUpstreamResponseOutcome::Handled { final_status } => {
+                        if (200..300).contains(&final_status) {
+                            for cap in &required_capabilities {
+                                crate::gateway::account_capabilities::mark_account_capability_supported(
+                                    account.id.as_str(),
+                                    *cap,
+                                );
+                            }
+                        }
                         match super::super::super::conversation_binding::record_conversation_binding_terminal_response(
                             storage, setup.conversation_routing.as_ref(), &account, attempt_model_for_log, final_status,
                         ) {

@@ -5,7 +5,7 @@ credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
 metrics: 127.0.0.1:20241
 ingress:
   - hostname: api.example.com
-    path: ^/v1/(models|responses|responses/compact|chat/completions|messages|messages/count_tokens)$
+    path: ^/v1/(models|responses|responses/compact|chat/completions|messages|messages/count_tokens|files(/[A-Za-z0-9._-]+(/uploaded)?)?)$
     service: http://127.0.0.1:48760
   - hostname: api.example.com
     service: http_status:404

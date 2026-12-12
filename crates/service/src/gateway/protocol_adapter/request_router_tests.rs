@@ -1196,3 +1196,47 @@ fn adapts_anthropic_output_config_format_and_strips_window_suffix() {
         "^[0-9a-f]{8}$"
     );
 }
+
+
+#[test]
+fn anthropic_messages_audio_document_and_video_adapt_to_responses() {
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "inspect attachments" },
+                    { "type": "audio", "source": { "type": "base64", "media_type": "audio/mpeg", "data": "SUQz" } },
+                    { "type": "document", "title": "report.pdf", "source": { "type": "file", "file_id": "file_doc_1" } },
+                    { "type": "video", "source": { "type": "file", "file_id": "file_vid_2" } }
+                ]
+            }
+        ]
+    });
+    let adapted = adapt_request_for_protocol(
+        PROTOCOL_ANTHROPIC_NATIVE,
+        "/v1/messages",
+        serde_json::to_vec(&body).expect("body"),
+    )
+    .expect("adapt request");
+    let payload: Value = serde_json::from_slice(&adapted.body).expect("adapted json");
+    let content = payload["input"][0]["content"]
+        .as_array()
+        .expect("content parts");
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[1]["type"], "input_audio");
+    assert_eq!(content[1]["audio_url"], "data:audio/mpeg;base64,SUQz");
+    assert_eq!(content[2]["type"], "input_file");
+    assert_eq!(content[2]["file_id"], "file_doc_1");
+    assert_eq!(content[2]["filename"], "report.pdf");
+    assert_eq!(content[3]["type"], "input_video_reference");
+    assert_eq!(content[3]["execution"], "server");
+    assert_eq!(content[3]["file_id"], "file_vid_2");
+    assert!(payload["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .any(|tool| tool["type"] == "video_read" && tool["execution"] == "server"));
+}

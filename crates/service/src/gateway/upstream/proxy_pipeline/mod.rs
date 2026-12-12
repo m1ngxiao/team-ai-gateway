@@ -3,7 +3,7 @@ pub(super) mod candidate_executor;
 pub(super) mod candidate_state;
 mod dynamic_failover;
 pub(super) mod execution_context;
-mod overload_retry;
+pub(in super::super) mod overload_retry;
 pub(super) mod request_gate;
 pub(super) mod request_setup;
 pub(super) mod response_finalize;

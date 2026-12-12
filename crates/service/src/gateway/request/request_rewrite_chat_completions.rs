@@ -114,7 +114,59 @@ fn flatten_responses_message_content(content: &Value) -> Option<Value> {
                                     "url": image_url
                                 }
                             }));
+                        } else if item_obj.get("file_id").is_some() {
+                            multimodal_parts.push(item.clone());
                         }
+                    }
+                    "input_audio" => {
+                        if let Some(audio_url) = item_obj.get("audio_url").and_then(Value::as_str) {
+                            if let Some(rest) = audio_url.strip_prefix("data:") {
+                                if let Some((meta, b64)) = rest.split_once(";base64,") {
+                                    let fmt = match meta.trim().to_ascii_lowercase().as_str() {
+                                        "audio/mpeg" | "audio/mp3" => "mp3",
+                                        "audio/wav" | "audio/wave" | "audio/x-wav" => "wav",
+                                        "audio/mp4" | "audio/m4a" => "m4a",
+                                        "audio/webm" => "webm",
+                                        "audio/ogg" => "ogg",
+                                        "audio/flac" => "flac",
+                                        "audio/pcm" => "pcm16",
+                                        _ => "wav",
+                                    };
+                                    multimodal_parts.push(json!({
+                                        "type": "input_audio",
+                                        "input_audio": {
+                                            "data": b64,
+                                            "format": fmt,
+                                        }
+                                    }));
+                                } else {
+                                    multimodal_parts.push(item.clone());
+                                }
+                            } else {
+                                multimodal_parts.push(item.clone());
+                            }
+                        } else if item_obj.get("file_id").is_some()
+                            || item_obj.get("input_audio").is_some()
+                        {
+                            multimodal_parts.push(item.clone());
+                        }
+                    }
+                    "input_file" => {
+                        let mut file_obj = serde_json::Map::new();
+                        for key in ["file_id", "file_data", "file_url", "filename"] {
+                            if let Some(val) = item_obj.get(key) {
+                                file_obj.insert(key.to_string(), val.clone());
+                            }
+                        }
+                        if !file_obj.is_empty() {
+                            multimodal_parts.push(json!({
+                                "type": "file",
+                                "file": Value::Object(file_obj),
+                            }));
+                        }
+                    }
+                    "input_video_reference" | "input_video" => {
+                        multimodal_parts.push(item.clone());
                     }
                     _ => {}
                 }
@@ -446,7 +498,14 @@ pub(super) fn ensure_reasoning_effort(
             changed = true;
         }
     }
-    if obj.remove("reasoning").is_some() {
+    let has_experimental_persistent = obj
+        .get("reasoning")
+        .and_then(Value::as_object)
+        .and_then(|reasoning| reasoning.get("experimental"))
+        .and_then(Value::as_object)
+        .and_then(|experimental| experimental.get("persistent"))
+        .is_some_and(|value| !value.is_null());
+    if !has_experimental_persistent && obj.remove("reasoning").is_some() {
         changed = true;
     }
     changed
@@ -469,6 +528,9 @@ pub(super) fn apply_reasoning_override(
     reasoning_effort: Option<&str>,
 ) -> bool {
     if !is_chat_completions_create_path(path) {
+        return false;
+    }
+    if super::responses::request_uses_persistent_reasoning(obj) {
         return false;
     }
     let Some(level) = reasoning_effort else {

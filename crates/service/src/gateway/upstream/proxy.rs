@@ -1428,6 +1428,141 @@ pub(in super::super) fn proxy_validated_request(
         }
         CandidatePrecheckResult::Responded => return Ok(()),
     };
+    let referenced_file_ids =
+        super::super::file_affinity::extract_referenced_file_ids_from_bytes(body.as_ref());
+    let pinned_file_account_id = match super::super::file_affinity::resolve_file_affinity_account(
+        &storage,
+        platform_key_hash.as_str(),
+        referenced_file_ids.as_slice(),
+    ) {
+        Ok(super::super::file_affinity::FileAffinityResolution::None) => None,
+        Ok(super::super::file_affinity::FileAffinityResolution::BoundAccount(account_id)) => {
+            match super::super::file_affinity::pin_candidates_to_file_account(
+                &storage,
+                &mut candidates,
+                account_id.as_str(),
+            ) {
+                Ok(true) => Some(account_id),
+                Ok(false) => {
+                    return respond_model_route_error(
+                        request,
+                        &storage,
+                        trace_id.as_str(),
+                        key_id.as_str(),
+                        original_path.as_str(),
+                        path.as_str(),
+                        request_method.as_str(),
+                        response_adapter,
+                        service_tier_for_log.as_deref(),
+                        effective_service_tier_for_log.as_deref(),
+                        service_tier_source_for_log.as_deref(),
+                        gateway_mode_for_log.as_deref(),
+                        client_model_for_log.as_deref(),
+                        model_for_log.as_deref(),
+                        model_source_for_log.as_deref(),
+                        client_reasoning_for_log.as_deref(),
+                        reasoning_for_log.as_deref(),
+                        reasoning_source_for_log.as_deref(),
+                        started_at,
+                        503,
+                        crate::gateway::bilingual_error(
+                            "文件归属的上游账号当前不可用，请重新上传文件",
+                            "upstream account owning referenced file_id is unavailable; please re-upload file",
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return respond_model_route_error(
+                        request,
+                        &storage,
+                        trace_id.as_str(),
+                        key_id.as_str(),
+                        original_path.as_str(),
+                        path.as_str(),
+                        request_method.as_str(),
+                        response_adapter,
+                        service_tier_for_log.as_deref(),
+                        effective_service_tier_for_log.as_deref(),
+                        service_tier_source_for_log.as_deref(),
+                        gateway_mode_for_log.as_deref(),
+                        client_model_for_log.as_deref(),
+                        model_for_log.as_deref(),
+                        model_source_for_log.as_deref(),
+                        client_reasoning_for_log.as_deref(),
+                        reasoning_for_log.as_deref(),
+                        reasoning_source_for_log.as_deref(),
+                        started_at,
+                        500,
+                        crate::gateway::bilingual_error("读取文件亲和账号失败", err),
+                    );
+                }
+            }
+        }
+        Ok(super::super::file_affinity::FileAffinityResolution::Conflict { .. }) => {
+            return respond_model_route_error(
+                request,
+                &storage,
+                trace_id.as_str(),
+                key_id.as_str(),
+                original_path.as_str(),
+                path.as_str(),
+                request_method.as_str(),
+                response_adapter,
+                service_tier_for_log.as_deref(),
+                effective_service_tier_for_log.as_deref(),
+                service_tier_source_for_log.as_deref(),
+                gateway_mode_for_log.as_deref(),
+                client_model_for_log.as_deref(),
+                model_for_log.as_deref(),
+                model_source_for_log.as_deref(),
+                client_reasoning_for_log.as_deref(),
+                reasoning_for_log.as_deref(),
+                reasoning_source_for_log.as_deref(),
+                started_at,
+                409,
+                crate::gateway::bilingual_error(
+                    "同一请求引用的多个 file_id 归属不同上游账号，请在同一会话下重新上传文件",
+                    "referenced file_ids belong to different upstream accounts; re-upload within the same session",
+                ),
+            );
+        }
+        Err(err) => {
+            return respond_model_route_error(
+                request,
+                &storage,
+                trace_id.as_str(),
+                key_id.as_str(),
+                original_path.as_str(),
+                path.as_str(),
+                request_method.as_str(),
+                response_adapter,
+                service_tier_for_log.as_deref(),
+                effective_service_tier_for_log.as_deref(),
+                service_tier_source_for_log.as_deref(),
+                gateway_mode_for_log.as_deref(),
+                client_model_for_log.as_deref(),
+                model_for_log.as_deref(),
+                model_source_for_log.as_deref(),
+                client_reasoning_for_log.as_deref(),
+                reasoning_for_log.as_deref(),
+                reasoning_source_for_log.as_deref(),
+                started_at,
+                500,
+                crate::gateway::bilingual_error("解析文件亲和绑定失败", err),
+            );
+        }
+    };
+    let required_capabilities =
+        super::super::account_capabilities::detect_required_capabilities_from_body(body.as_ref());
+    let allow_drop_unsupported = conversation_binding.is_none()
+        || super::proxy_pipeline::overload_retry::aggressive_retry_enabled()
+        || super::proxy_pipeline::overload_retry::request_is_portable(body.as_ref());
+    super::super::account_capabilities::filter_candidates_for_capabilities(
+        &mut candidates,
+        required_capabilities.as_slice(),
+        pinned_file_account_id.as_deref(),
+        allow_drop_unsupported,
+    );
     let setup = prepare_request_setup(
         &storage,
         path.as_str(),
@@ -1444,6 +1579,7 @@ pub(in super::super) fn proxy_validated_request(
         conversation_binding.as_ref(),
         model_for_log.as_deref(),
         trace_id.as_str(),
+        pinned_file_account_id.as_deref(),
     );
     if context_management.needs_compaction_summary()
         && response_adapter == super::super::ResponseAdapter::AnthropicMessagesFromResponses

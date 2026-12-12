@@ -5,6 +5,7 @@ use super::account_subscriptions::delete_account_subscription_for_account_sql;
 use super::accounts_sql::*;
 use super::agent_identities::delete_account_agent_identity_for_account_sql;
 use super::conversation_bindings::delete_conversation_bindings_for_account_sql;
+use super::openai_file_bindings::delete_openai_file_bindings_for_account_sql;
 use super::events::delete_events_for_account_sql;
 use super::key_id_filters::{normalize_text_ids, text_id_in_clause, SQLITE_IN_CLAUSE_BATCH_SIZE};
 use super::tokens::delete_token_for_account_sql;
@@ -1356,6 +1357,7 @@ impl Storage {
         tx.execute(delete_usage_snapshots_for_account_sql(), [account_id])?;
         tx.execute(delete_events_for_account_sql(), [account_id])?;
         tx.execute(delete_conversation_bindings_for_account_sql(), [account_id])?;
+        tx.execute(delete_openai_file_bindings_for_account_sql(), [account_id])?;
         tx.execute(
             "DELETE FROM account_proxy_settings WHERE account_id = ?1",
             [account_id],
@@ -1393,6 +1395,7 @@ impl Storage {
             delete_accounts_from_table(&tx, "usage_snapshots", "account_id", chunk)?;
             delete_accounts_from_table(&tx, "events", "account_id", chunk)?;
             delete_accounts_from_table(&tx, "conversation_bindings", "account_id", chunk)?;
+            delete_accounts_from_table(&tx, "openai_file_bindings", "account_id", chunk)?;
             deleted += delete_accounts_from_table(&tx, "accounts", "id", chunk)?;
         }
         tx.commit()?;

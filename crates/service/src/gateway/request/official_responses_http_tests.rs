@@ -165,3 +165,46 @@ fn codex_http_rules_normalize_none_and_minimal_reasoning_effort_to_low() {
         );
     }
 }
+
+
+#[test]
+fn codex_http_rules_preserve_disabled_effort_and_skip_override_for_persistent_mode() {
+    let mut disabled_obj = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "instructions": "follow rules",
+        "input": [],
+        "reasoning": {"effort": "disabled", "summary": "auto"}
+    })
+    .as_object()
+    .cloned()
+    .expect("object");
+
+    assert!(!super::apply_reasoning_override("/v1/responses", &mut disabled_obj, Some("high")));
+    let _ = apply_codex_http_request_rules("/v1/responses", &mut disabled_obj, true, None, false, None);
+    assert_eq!(
+        disabled_obj
+            .get("reasoning")
+            .and_then(Value::as_object)
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str),
+        Some("disabled")
+    );
+
+    let mut experimental_obj = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "instructions": "follow rules",
+        "input": [],
+        "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}
+    })
+    .as_object()
+    .cloned()
+    .expect("object");
+    assert!(!super::apply_reasoning_override("/v1/responses", &mut experimental_obj, Some("high")));
+    assert!(
+        experimental_obj
+            .get("reasoning")
+            .and_then(Value::as_object)
+            .and_then(|reasoning| reasoning.get("effort"))
+            .is_none()
+    );
+}
