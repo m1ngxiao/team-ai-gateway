@@ -208,3 +208,30 @@ fn codex_http_rules_preserve_disabled_effort_and_skip_override_for_persistent_mo
             .is_none()
     );
 }
+
+#[test]
+fn retain_official_fields_preserves_background_for_responses_but_codex_and_compact_drop_it() {
+    let payload = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "background": true,
+        "input": "long running task",
+        "tools": [{"type": "clock"}],
+        "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
+        "unknown_field": "drop-me"
+    });
+
+    let mut official_obj = payload.as_object().cloned().expect("object");
+    let dropped_official = super::retain_official_fields("/v1/responses", &mut official_obj);
+    assert_eq!(official_obj.get("background"), Some(&serde_json::json!(true)));
+    assert_eq!(dropped_official, vec!["unknown_field".to_string()]);
+
+    let mut compact_obj = payload.as_object().cloned().expect("object");
+    let dropped_compact = super::retain_official_fields("/v1/responses/compact", &mut compact_obj);
+    assert!(compact_obj.get("background").is_none());
+    assert!(dropped_compact.iter().any(|key| key == "background"));
+
+    let mut codex_obj = payload.as_object().cloned().expect("object");
+    let dropped_codex = super::retain_codex_fields("/v1/responses", &mut codex_obj);
+    assert!(codex_obj.get("background").is_none());
+    assert!(dropped_codex.iter().any(|key| key == "background"));
+}

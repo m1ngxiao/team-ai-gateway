@@ -627,6 +627,7 @@ pub(crate) fn retain_official_fields(path: &str, obj: &mut Map<String, Value>) -
         path,
         obj,
         &[
+            "background",
             "include",
             "input",
             "instructions",
