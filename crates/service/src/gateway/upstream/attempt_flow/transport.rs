@@ -653,6 +653,10 @@ impl AsyncStreamRequestError {
     pub(in crate::gateway) fn is_connect(&self) -> bool {
         matches!(self, Self::Request(err) if err.is_connect())
     }
+
+    pub(in crate::gateway) fn is_response_headers_timeout(&self) -> bool {
+        matches!(self, Self::ResponseHeadersTimeout(_))
+    }
 }
 
 impl std::fmt::Display for AsyncStreamRequestError {
@@ -1322,6 +1326,16 @@ fn send_upstream_request_with_compression_override(
                     );
                     return Err(first_err.to_string());
                 }
+                if first_err.is_response_headers_timeout() {
+                    log::warn!(
+                        "event=gateway_transport_skip_fresh_retry_on_response_headers_timeout path={} account_id={} target_url={} first_err={}",
+                        request_ctx.request_path,
+                        account.id,
+                        target_url,
+                        first_err
+                    );
+                    return Err(first_err.to_string());
+                }
                 if generation_budget
                     .as_ref()
                     .is_some_and(|budget| !budget.can_send())
@@ -1414,18 +1428,21 @@ fn send_upstream_request_with_compression_override(
             }
         }
     } else {
-        let send_request = |builder: reqwest::blocking::RequestBuilder| -> Result<reqwest::blocking::Response, (String, bool)> {
+        let send_request = |builder: reqwest::blocking::RequestBuilder| -> Result<reqwest::blocking::Response, (String, bool, bool)> {
             if let Some(budget) = generation_budget.as_ref() {
-                budget.before_send().map_err(|err| (err.to_string(), false))?;
+                budget
+                    .before_send()
+                    .map_err(|err| (err.to_string(), false, false))?;
             }
             builder.send().map_err(|err| {
                 let is_connect = err.is_connect();
+                let is_timeout = err.is_timeout();
                 if is_connect {
                     if let Some(budget) = generation_budget.as_ref() {
                         budget.refund_unconnected_send();
                     }
                 }
-                (err.to_string(), is_connect)
+                (err.to_string(), is_connect, is_timeout)
             })
         };
         match send_request(build_request(
@@ -1434,10 +1451,20 @@ fn send_upstream_request_with_compression_override(
             &body_for_request,
         )) {
             Ok(resp) => Ok(resp.into()),
-            Err((first_err, first_is_connect)) => {
+            Err((first_err, first_is_connect, first_is_timeout)) => {
                 if first_is_connect {
                     log::warn!(
                         "event=gateway_transport_skip_fresh_retry_on_connect_error path={} account_id={} target_url={} first_err={}",
+                        request_ctx.request_path,
+                        account.id,
+                        target_url,
+                        first_err
+                    );
+                    return Err(first_err);
+                }
+                if first_is_timeout {
+                    log::warn!(
+                        "event=gateway_transport_skip_fresh_retry_on_timeout path={} account_id={} target_url={} first_err={}",
                         request_ctx.request_path,
                         account.id,
                         target_url,
@@ -1484,7 +1511,7 @@ fn send_upstream_request_with_compression_override(
                             );
                             Ok(resp.into())
                         }
-                        Err((second_err, _)) => {
+                        Err((second_err, _, _)) => {
                             log::warn!(
                                 "event=gateway_transport_retry_without_compression_failed path={} account_id={} target_url={} first_err={} retry_err={}",
                                 request_ctx.request_path,
@@ -1511,7 +1538,7 @@ fn send_upstream_request_with_compression_override(
                             );
                             Ok(resp.into())
                         }
-                        Err((second_err, _)) => {
+                        Err((second_err, _, _)) => {
                             log::warn!(
                                 "event=gateway_transport_retry_with_fresh_client_failed path={} account_id={} target_url={} first_err={} retry_err={}",
                                 request_ctx.request_path,

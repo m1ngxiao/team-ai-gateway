@@ -88,21 +88,34 @@ where
                     }
                 };
             }
+            let is_timeout = is_transport_timeout_error(err_msg.as_str());
+            let attempt_status = if is_timeout { 504 } else { 502 };
             super::super::super::mark_account_cooldown(
                 &account.id,
                 super::super::super::CooldownReason::Network,
             );
-            log_gateway_result(Some(url), 502, Some(err_msg.as_str()));
+            log_gateway_result(Some(url), attempt_status, Some(err_msg.as_str()));
             if should_failover_transport_error(url, has_more_candidates) {
                 PrimaryAttemptResult::Failover
             } else {
                 PrimaryAttemptResult::Terminal {
-                    status_code: 502,
-                    message: format!("upstream error: {err}"),
+                    status_code: attempt_status,
+                    message: if is_timeout {
+                        err_msg
+                    } else {
+                        format!("upstream error: {err}")
+                    },
                 }
             }
         }
     }
+}
+
+fn is_transport_timeout_error(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline exceeded")
 }
 
 fn should_failover_transport_error(url: &str, has_more_candidates: bool) -> bool {

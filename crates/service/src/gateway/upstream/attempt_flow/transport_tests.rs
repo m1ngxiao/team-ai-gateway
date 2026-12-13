@@ -1577,3 +1577,127 @@ fn send_websocket_upstream_request_falls_back_on_unreachable_host() {
     );
     assert!(result.is_err(), "expected Err when host is unreachable");
 }
+
+#[test]
+fn send_upstream_request_skips_fresh_client_retry_on_response_headers_timeout() {
+    use super::super::super::generation_budget;
+    use codexmanager_core::storage::Account;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let _env_lock = crate::test_env_guard();
+    let _reload_guard = RuntimeConfigReloadGuard;
+    let _headers_timeout_guard =
+        EnvGuard::set("CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS", "60");
+    let _stream_timeout_guard = EnvGuard::set("CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS", "5000");
+    let _compression_guard = EnvGuard::set("CODEXMANAGER_ENABLE_REQUEST_COMPRESSION", "1");
+    let _proxy_guard = EnvGuard::set("CODEXMANAGER_UPSTREAM_PROXY_URL", "");
+    let _proxy_list_guard = EnvGuard::set("CODEXMANAGER_PROXY_LIST", "");
+    let _no_proxy_guard = EnvGuard::set("no_proxy", "127.0.0.1,localhost");
+    let _upper_no_proxy_guard = EnvGuard::set("NO_PROXY", "127.0.0.1,localhost");
+    crate::gateway::reload_runtime_config_from_env();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind delayed-header mock upstream");
+    listener
+        .set_nonblocking(true)
+        .expect("set mock upstream listener nonblocking");
+    let addr = listener.local_addr().expect("mock upstream addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted_clone = Arc::clone(&accepted);
+    let stop_clone = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        let mut held_streams = Vec::new();
+        while !stop_clone.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    held_streams.push(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held_streams);
+    });
+
+    let scope = generation_budget::enter(
+        true,
+        "transport_headers_timeout_no_dup_retry",
+        "gpt-6.3-astra",
+        "trace-hdr-timeout",
+        None,
+    );
+    let account = Account {
+        id: "acc_headers_timeout_no_dup_retry".to_string(),
+        label: "test".to_string(),
+        issuer: String::new(),
+        chatgpt_account_id: None,
+        workspace_id: None,
+        group_name: None,
+        sort: 0,
+        status: "active".to_string(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build blocking client");
+    let incoming_headers = crate::gateway::IncomingHeaderSnapshot::default();
+    let request_ctx = super::UpstreamRequestContext {
+        request_path: "/v1/responses",
+        protocol_type: crate::apikey_profile::PROTOCOL_OPENAI_COMPAT,
+        is_fedramp: false,
+    };
+    let body = Bytes::from_static(br#"{"model":"gpt-6.3-astra","input":"hello"}"#);
+    let target_url = format!("http://{addr}/backend-api/codex/responses");
+
+    let started = Instant::now();
+    let result = super::send_upstream_request(
+        &client,
+        &reqwest::Method::POST,
+        target_url.as_str(),
+        Some(Instant::now() + Duration::from_secs(5)),
+        request_ctx,
+        &incoming_headers,
+        &body,
+        true,
+        "tok",
+        &account,
+        false,
+    );
+    let elapsed = started.elapsed();
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().expect("join mock upstream server");
+
+    let err = match result {
+        Ok(_) => panic!("expected response headers timeout error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("upstream response headers timed out after 60 ms"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "response headers timeout must not trigger a duplicate fresh-client retry"
+    );
+    assert_eq!(
+        scope.sent_count(),
+        1,
+        "post-connect response headers timeout must count only the initial send"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "single headers timeout took unexpectedly long: {elapsed:?}"
+    );
+}

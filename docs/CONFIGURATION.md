@@ -118,7 +118,9 @@ Claude 订阅账号池 Key 可使用 `POST /v1/messages`、`POST /v1/responses`�
 | `CODEXMANAGER_QUOTA_AWARE_SNAPSHOT_TTL_MS` | 进程内额度路由快照缓存时间；默认 3000 毫秒 |
 | `CODEXMANAGER_ACCOUNT_MAX_INFLIGHT` | 所有账号共同使用的单账号总在途上限；源码默认 0 |
 | `CODEXMANAGER_REQUEST_GATE_WAIT_TIMEOUT_MS` | 请求门等待限制；0 表示不额外配置该等待超时 |
+| `CODEXMANAGER_ENABLE_REQUEST_COMPRESSION` | ChatGPT Codex `/v1/responses` 流式请求体 zstd 压缩；源码与 Compose 默认 true |
 | `CODEXMANAGER_UPSTREAM_CONNECT_TIMEOUT_SECS` | 上游连接超时；源码默认 15 秒 |
+| `CODEXMANAGER_UPSTREAM_RESPONSE_HEADERS_TIMEOUT_MS` | 等待上游返回 HTTP 响应头的超时；源码默认 0，Compose 默认 120000 毫秒 |
 | `CODEXMANAGER_UPSTREAM_TOTAL_TIMEOUT_MS` | 整次上游请求总超时；源码默认 0，重试共享该期限 |
 | `CODEXMANAGER_UPSTREAM_STREAM_TIMEOUT_MS` | 上游流处理超时；源码默认 300000 毫秒 |
 | `CODEXMANAGER_DYNAMIC_OVERLOAD_ENABLED` | 启动时动态备用开关；源码默认 false，Compose 显式映射启用 |
