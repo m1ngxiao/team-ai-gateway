@@ -59,7 +59,7 @@ ssh -N -L 48761:127.0.0.1:48761 user@your-server
 
 ## 启用只读看板
 
-先完成主服务首次启动，使 `codexmanager.db` 存在。构建可选镜像：
+先完成主服务首次启动，使 `codexmanager.db` 与 `codexmanager.rpc-token` 存在。构建可选镜像：
 
 ```bash
 sudo bash scripts/server.sh --env-file deploy/.env build dashboard
@@ -90,7 +90,7 @@ sudo bash scripts/server.sh --env-file deploy/.env --dashboard up
 sudo bash scripts/server.sh --env-file deploy/.env --dashboard status
 ```
 
-看板访问 `http://127.0.0.1:48763`，远程可类似设置 SSH 转发。首次 snapshot 生成前看板可能暂时显示数据不可用。collector 没有网络，挂载源数据库为只读，只能写脱敏 snapshot；dashboard 只读该 snapshot，无法访问源数据库。
+看板访问 `http://127.0.0.1:48763`，远程可类似设置 SSH 转发。首次 snapshot 生成前看板可能暂时显示数据不可用。collector 没有网络，挂载源数据库为只读，只能写脱敏 snapshot；dashboard 只读该 snapshot 与内部 RPC token，无法访问源数据库；未配置 `DASHBOARD_QUOTA_RESET_PASSWORD` 时全员周额度重置默认禁用。
 
 ## 日常命令和启动检查
 

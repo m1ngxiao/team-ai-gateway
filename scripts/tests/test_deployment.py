@@ -36,7 +36,8 @@ def configuration(root):
     collector.update(profiles=["dashboard"], network_mode="none", read_only=True)
     dashboard = service([48763], [("/data", "data/dashboard", True),
                                 ("/run/dashboard/auth.json", "private/auth.json", True),
-                                ("/run/dashboard/collector.json", "private/collector.json", True)])
+                                ("/run/dashboard/collector.json", "private/collector.json", True),
+                                ("/run/gateway/rpc-token", "data/gateway/codexmanager.rpc-token", True)])
     dashboard.update(profiles=["dashboard"], read_only=True,
                      build={"context": str(root / "services/dashboard")})
     return {"services": {"gateway": gateway, "collector": collector, "dashboard": dashboard}}
@@ -178,6 +179,24 @@ class DeploymentTests(unittest.TestCase):
             deployment.verify_runtime(self.root, ["gateway"])
             with self.assertRaises(deployment.DeploymentError):
                 deployment.verify_runtime(self.root, ["collector"])
+
+    def test_dashboard_requires_read_only_rpc_token_mount_and_file(self):
+        writable_token = copy.deepcopy(self.config)
+        writable_token["services"]["dashboard"]["volumes"][3]["read_only"] = False
+        with self.assertRaises(deployment.DeploymentError):
+            deployment.validate_config(writable_token, self.root)
+        with patch.object(deployment, "CONTAINER_UID", os.geteuid()):
+            deployment.initialize_directories(self.root)
+            for name in ("private/auth.json", "private/collector.json"):
+                path = self.root / "deploy" / name
+                path.write_text("{}", encoding="utf-8")
+                path.chmod(0o600)
+            with self.assertRaises(deployment.DeploymentError):
+                deployment.verify_runtime(self.root, ["dashboard"])
+            token = self.root / "deploy/data/gateway/codexmanager.rpc-token"
+            token.write_text("token", encoding="utf-8")
+            token.chmod(0o600)
+            deployment.verify_runtime(self.root, ["dashboard"])
 
 
 if __name__ == "__main__":

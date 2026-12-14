@@ -125,7 +125,8 @@ def validate_config(config, root):
                       "/data": ("data/dashboard", False)},
         "dashboard": {"/data": ("data/dashboard", True),
                       "/run/dashboard/auth.json": ("private/auth.json", True),
-                      "/run/dashboard/collector.json": ("private/collector.json", True)},
+                      "/run/dashboard/collector.json": ("private/collector.json", True),
+                      "/run/gateway/rpc-token": ("data/gateway/codexmanager.rpc-token", True)},
     }
     host_ports = set()
     for name, service in services.items():
@@ -188,10 +189,10 @@ def verify_runtime(root, selected):
     if "collector" in selected:
         required.update({"private/collector.json", "data/gateway/codexmanager.db"})
     if "dashboard" in selected:
-        required.update({"private/auth.json", "private/collector.json"})
+        required.update({"private/auth.json", "private/collector.json", "data/gateway/codexmanager.rpc-token"})
     for relative in sorted(required):
         path = checked_path(root / "deploy", relative)
-        is_file = relative.endswith((".json", ".db"))
+        is_file = relative.endswith((".json", ".db", ".rpc-token"))
         require(path.is_file() if is_file else path.is_dir(),
                 f"Missing {relative}; initialize directories or dashboard configuration first.")
         metadata = path.stat()

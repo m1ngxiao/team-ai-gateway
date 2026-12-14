@@ -19,6 +19,7 @@
 | `DYNAMIC_OVERLOAD_ENABLED` | 服务启动时 | 映射到 `CODEXMANAGER_DYNAMIC_OVERLOAD_ENABLED`，模板默认 true |
 | `COLLECTOR_CPUS` / `COLLECTOR_MEMORY` | 容器创建时 | collector 资源限制 |
 | `DASHBOARD_CPUS` / `DASHBOARD_MEMORY` | 容器创建时 | dashboard 资源限制 |
+| `DASHBOARD_QUOTA_RESET_PASSWORD` | 运行时 | 可选看板“重置全员周额度”口令；默认留空禁用该操作 |
 | `TZ` | 运行时 | 容器系统日志时区；用量业务日固定为 `Asia/Shanghai`，管理端与看板一致 |
 | `SOURCE_REVISION` | 构建时 | 镜像来源标签；不决定源码从哪里获取 |
 
