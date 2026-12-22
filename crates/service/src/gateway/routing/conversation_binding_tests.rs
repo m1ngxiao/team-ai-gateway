@@ -884,3 +884,94 @@ fn failed_terminal_response_neither_migrates_nor_touches_binding() {
     assert_eq!(saved.updated_at, original.updated_at);
     assert_eq!(saved.last_model, original.last_model);
 }
+
+#[test]
+fn quota_aware_active_skew_rebalance_skips_existing_only_sources_and_moves_portable_sources() {
+    let _guard = crate::test_env_guard();
+    super::super::route_quality::clear_route_quality_for_tests();
+    super::super::quota_aware::clear_recent_binding_switches_for_tests();
+    let previous_strategy = std::env::var("CODEXMANAGER_ROUTE_STRATEGY").ok();
+    std::env::set_var("CODEXMANAGER_ROUTE_STRATEGY", "quota_aware");
+    super::super::route_hint::reload_from_env();
+
+    let now = now_ts();
+    let snapshot = QuotaAwareSnapshot::new([
+        (
+            "quota-skew-rich".to_string(),
+            QuotaAwareAccountMetrics {
+                remaining_percent: Some(77.0),
+                recent_tokens: 1_000,
+                active_bindings: 1,
+            },
+        ),
+        (
+            "quota-skew-low".to_string(),
+            QuotaAwareAccountMetrics {
+                remaining_percent: Some(21.0),
+                recent_tokens: 50_000_000,
+                active_bindings: 5,
+            },
+        ),
+    ]);
+
+    for (source, expect_rebalance) in [
+        (RouteConversationSource::PromptCacheKeyExistingOnly, false),
+        (RouteConversationSource::SessionAffinityExistingOnly, false),
+        (RouteConversationSource::PromptCacheKey, true),
+        (RouteConversationSource::NativeConversation, true),
+    ] {
+        let mut binding = sample_binding("quota-skew-low");
+        binding.created_at = now.saturating_sub(600);
+        binding.updated_at = now.saturating_sub(30);
+        binding.last_used_at = now.saturating_sub(30);
+        let mut candidates = vec![
+            (
+                sample_account("quota-skew-rich", 0),
+                sample_token("quota-skew-rich"),
+            ),
+            (
+                sample_account("quota-skew-low", 1),
+                sample_token("quota-skew-low"),
+            ),
+        ];
+        let routing = prepare_conversation_routing_with_source(
+            "key-hash-skew",
+            Some("conv-skew"),
+            Some(&binding),
+            &mut candidates,
+            source,
+        )
+        .expect("routing context");
+
+        let plan = apply_candidate_rotation_with_quota(
+            &mut candidates,
+            Some(&routing),
+            "key-hash-skew",
+            Some("gpt-5.4"),
+            None,
+            Some(&snapshot),
+        );
+        if expect_rebalance {
+            assert_eq!(
+                plan.source,
+                CandidateRotationSource::QuotaAwareRebalance,
+                "source {source:?} should rebalance active large skew"
+            );
+            assert_eq!(candidates[0].0.id, "quota-skew-rich");
+        } else {
+            assert_eq!(
+                plan.source,
+                CandidateRotationSource::ConversationBinding,
+                "source {source:?} with previous_response_id must stay on bound account"
+            );
+            assert_eq!(candidates[0].0.id, "quota-skew-low");
+        }
+    }
+
+    if let Some(value) = previous_strategy {
+        std::env::set_var("CODEXMANAGER_ROUTE_STRATEGY", value);
+    } else {
+        std::env::remove_var("CODEXMANAGER_ROUTE_STRATEGY");
+    }
+    super::super::route_hint::reload_from_env();
+}

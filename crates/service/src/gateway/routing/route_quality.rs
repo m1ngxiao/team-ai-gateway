@@ -5,6 +5,11 @@ use std::sync::{Mutex, OnceLock};
 const DEFAULT_ROUTE_HEALTH_SCORE: i32 = 100;
 const MIN_ROUTE_HEALTH_SCORE: i32 = 0;
 const MAX_ROUTE_HEALTH_SCORE: i32 = 200;
+const ROUTE_HEALTH_HALF_LIFE_SECS_ENV: &str = "CODEXMANAGER_ROUTE_HEALTH_HALF_LIFE_SECS";
+const DEFAULT_ROUTE_HEALTH_HALF_LIFE_SECS: i64 = 180;
+const MIN_ROUTE_HEALTH_HALF_LIFE_SECS: i64 = 10;
+const RECOVERY_SUCCESS_ROUTE_HEALTH_DELTA: i32 = 16;
+const PROMOTED_HEALTHY_MIN_ROUTE_HEALTH_SCORE: i32 = 92;
 
 #[derive(Debug, Clone, Default)]
 struct RouteQualityRecord {
@@ -38,15 +43,37 @@ struct RouteQualityState {
 ///
 /// # 返回
 /// 无
-fn with_map_mut<F>(mutator: F)
+fn with_map_mut_at<F>(now: i64, mutator: F)
 where
     F: FnOnce(&mut HashMap<String, RouteQualityRecord>, i64),
 {
     let lock = ROUTE_QUALITY.get_or_init(|| Mutex::new(RouteQualityState::default()));
     let mut state = crate::lock_utils::lock_recover(lock, "route_quality_state");
-    let now = now_ts();
     maybe_cleanup_route_quality(&mut state, now);
     mutator(&mut state.entries, now);
+}
+
+fn route_health_half_life_secs() -> i64 {
+    std::env::var(ROUTE_HEALTH_HALF_LIFE_SECS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(DEFAULT_ROUTE_HEALTH_HALF_LIFE_SECS)
+        .max(MIN_ROUTE_HEALTH_HALF_LIFE_SECS)
+}
+
+fn effective_health_score_at(record: &RouteQualityRecord, now: i64) -> i32 {
+    let raw = record
+        .health_score
+        .clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE);
+    if raw >= DEFAULT_ROUTE_HEALTH_SCORE || record.updated_at <= 0 || now <= record.updated_at {
+        return raw;
+    }
+    let elapsed = (now - record.updated_at) as f64;
+    let half_life = route_health_half_life_secs() as f64;
+    let deficit = (DEFAULT_ROUTE_HEALTH_SCORE - raw) as f64;
+    let remaining_deficit = (deficit * 0.5_f64.powf(elapsed / half_life)).floor() as i32;
+    (DEFAULT_ROUTE_HEALTH_SCORE - remaining_deficit)
+        .clamp(MIN_ROUTE_HEALTH_SCORE, DEFAULT_ROUTE_HEALTH_SCORE)
 }
 
 /// 函数 `record_route_quality`
@@ -61,15 +88,25 @@ where
 /// # 返回
 /// 无
 pub(crate) fn record_route_quality(account_id: &str, status_code: u16) {
-    with_map_mut(|map, now| {
+    record_route_quality_at(account_id, status_code, now_ts());
+}
+
+pub(crate) fn record_route_quality_at(account_id: &str, status_code: u16, now: i64) {
+    with_map_mut_at(now, |map, now| {
         let record = map.entry(account_id.to_string()).or_default();
-        if record.updated_at == 0 {
-            record.health_score = DEFAULT_ROUTE_HEALTH_SCORE;
-        }
+        let base = if record.updated_at == 0 {
+            DEFAULT_ROUTE_HEALTH_SCORE
+        } else {
+            effective_health_score_at(record, now)
+        };
         record.updated_at = now;
-        let delta = route_health_delta(status_code);
+        let delta = if (200..=299).contains(&status_code) && base < DEFAULT_ROUTE_HEALTH_SCORE {
+            RECOVERY_SUCCESS_ROUTE_HEALTH_DELTA
+        } else {
+            route_health_delta(status_code)
+        };
         record.health_score =
-            (record.health_score + delta).clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE);
+            (base + delta).clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE);
         match status_code {
             200..=299 => {
                 record.success_2xx = record.success_2xx.saturating_add(1);
@@ -105,22 +142,50 @@ pub(crate) fn record_route_quality(account_id: &str, status_code: u16) {
 const OVERLOAD_ROUTE_HEALTH_DELTA: i32 = -35;
 
 pub(crate) fn record_route_overload(account_id: &str) {
-    with_map_mut(|map, now| {
+    record_route_overload_at(account_id, now_ts());
+}
+
+pub(crate) fn record_route_overload_at(account_id: &str, now: i64) {
+    with_map_mut_at(now, |map, now| {
         let record = map.entry(account_id.to_string()).or_default();
-        if record.updated_at == 0 {
-            record.health_score = DEFAULT_ROUTE_HEALTH_SCORE;
-        }
+        let base = if record.updated_at == 0 {
+            DEFAULT_ROUTE_HEALTH_SCORE
+        } else {
+            effective_health_score_at(record, now)
+        };
         record.updated_at = now;
-        record.health_score = (record.health_score + OVERLOAD_ROUTE_HEALTH_DELTA)
+        record.health_score = (base + OVERLOAD_ROUTE_HEALTH_DELTA)
             .clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE);
         record.upstream_5xx = record.upstream_5xx.saturating_add(1);
     });
 }
 
+pub(crate) fn record_route_recovery_healthy(account_id: &str) {
+    record_route_recovery_healthy_at(account_id, now_ts());
+}
+
+pub(crate) fn record_route_recovery_healthy_at(account_id: &str, now: i64) {
+    with_map_mut_at(now, |map, now| {
+        let record = map.entry(account_id.to_string()).or_default();
+        let base = if record.updated_at == 0 {
+            DEFAULT_ROUTE_HEALTH_SCORE
+        } else {
+            effective_health_score_at(record, now)
+        };
+        record.updated_at = now;
+        record.health_score = base
+            .max(PROMOTED_HEALTHY_MIN_ROUTE_HEALTH_SCORE)
+            .clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE);
+    });
+}
+
 pub(crate) fn route_health_score(account_id: &str) -> i32 {
+    route_health_score_at(account_id, now_ts())
+}
+
+pub(crate) fn route_health_score_at(account_id: &str, now: i64) -> i32 {
     let lock = ROUTE_QUALITY.get_or_init(|| Mutex::new(RouteQualityState::default()));
     let mut state = crate::lock_utils::lock_recover(lock, "route_quality_state");
-    let now = now_ts();
     let Some(record) = state.entries.get(account_id).cloned() else {
         return DEFAULT_ROUTE_HEALTH_SCORE;
     };
@@ -128,9 +193,7 @@ pub(crate) fn route_health_score(account_id: &str) -> i32 {
         state.entries.remove(account_id);
         return DEFAULT_ROUTE_HEALTH_SCORE;
     }
-    record
-        .health_score
-        .clamp(MIN_ROUTE_HEALTH_SCORE, MAX_ROUTE_HEALTH_SCORE)
+    effective_health_score_at(&record, now)
 }
 
 /// 函数 `route_quality_penalty`

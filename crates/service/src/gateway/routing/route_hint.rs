@@ -149,7 +149,7 @@ fn apply_route_strategy_with_source_and_quota(
     if mode == ROUTE_MODE_QUOTA_AWARE {
         apply_balanced_account_round_robin(candidates, key_id, model);
         if let Some(snapshot) = quota_snapshot {
-            super::quota_aware::order_candidates(candidates, snapshot);
+            super::quota_aware::order_candidates_for_model(candidates, snapshot, model);
         }
         return default_application;
     }

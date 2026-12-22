@@ -39,6 +39,7 @@ fn healthy(runtime: &Runtime, accounts: &[&str], model: &str) {
                 backoff_level: 0,
                 inflight: 0,
                 last_used: runtime.clock.millis(),
+                last_overload_pool: None,
             },
         );
     }
@@ -563,4 +564,193 @@ fn state_limits_reject_new_keys_without_evicting_active_circuits_or_budgets() {
     let fresh = reserve(&runtime, "new-account-after-ttl", "m").unwrap();
     assert_eq!(fresh.phase(), "half_open");
     assert!(runtime.state.lock().unwrap().circuits.len() < MAX_CIRCUITS);
+}
+
+#[test]
+fn post_overload_recovery_ramps_concurrency_progressively_with_successes() {
+    let (runtime, clock) = fixture();
+    let account = "dynamic-aimd-ramp";
+    let mut failed = reserve(&runtime, account, "m").unwrap();
+    failed.record_overload(None);
+    drop(failed);
+
+    // Open cooldown reports remaining seconds (>= 2s for 3s ±20% backoff).
+    assert!(
+        runtime
+            .account_model_retry_after_secs(account, "m")
+            .is_some_and(|secs| secs >= 2)
+    );
+
+    clock.set(open_until(&runtime, account, "m"));
+    let mut probe = reserve(&runtime, account, "m").unwrap();
+    assert_eq!(probe.phase(), "half_open");
+    assert_eq!(
+        runtime.account_model_retry_after_secs(account, "m"),
+        Some(HALF_OPEN_RETRY_AFTER_SECS)
+    );
+    probe.record_success();
+    drop(probe);
+    let recovery_since = clock.millis();
+    assert_eq!(runtime.account_model_retry_after_secs(account, "m"), None);
+
+    // Verify 4 -> 8 -> 11 ramp when recovery_limit is configured to 11, and clamping when < 4.
+    {
+        let mut circuit = Circuit {
+            phase: Phase::Recovering {
+                since: recovery_since,
+                successes: 0,
+            },
+            generation: 1,
+            backoff_level: 1,
+            inflight: 0,
+            last_used: recovery_since,
+            last_overload_pool: None,
+        };
+        assert_eq!(circuit.recovering_inflight_cap_with_limit(11), 4);
+        assert_eq!(circuit.recovering_inflight_cap_with_limit(2), 2);
+        circuit.phase = Phase::Recovering {
+            since: recovery_since,
+            successes: 1,
+        };
+        assert_eq!(circuit.recovering_inflight_cap_with_limit(11), 8);
+        circuit.phase = Phase::Recovering {
+            since: recovery_since,
+            successes: 2,
+        };
+        assert_eq!(circuit.recovering_inflight_cap_with_limit(11), 11);
+    }
+
+    // successes == 0 -> cap 4 (clamped by default recovery_limit() == 8)
+    let mut p0 = (0..4)
+        .map(|_| reserve(&runtime, account, "m").unwrap())
+        .collect::<Vec<_>>();
+    assert!(reserve(&runtime, account, "m").is_none());
+    p0[0].record_success();
+    drop(p0);
+
+    // successes == 1 -> cap 8 (== default recovery_limit())
+    let mut p1 = (0..recovery_limit())
+        .map(|_| reserve(&runtime, account, "m").unwrap())
+        .collect::<Vec<_>>();
+    assert!(reserve(&runtime, account, "m").is_none());
+    p1[0].record_success();
+    p1[1].record_success();
+    drop(p1);
+
+    // successes == 3 before RECOVERY_MS -> still bounded by recovery_limit()
+    let p3 = (0..recovery_limit())
+        .map(|_| reserve(&runtime, account, "m").unwrap())
+        .collect::<Vec<_>>();
+    assert!(reserve(&runtime, account, "m").is_none());
+    drop(p3);
+
+    // After RECOVERY_MS, promotes to Healthy and exceeds recovery_limit() up to account_limit.
+    clock.set(recovery_since + RECOVERY_MS);
+    let healthy_permits = (0..recovery_limit() + 2)
+        .map(|_| {
+            runtime
+                .select("shared-pool", "m", &[account.to_owned()], &[], 12, true)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(healthy_permits[0].phase(), "healthy");
+    assert_eq!(runtime.account_model_retry_after_secs(account, "m"), None);
+    drop(healthy_permits);
+}
+
+#[test]
+fn circuit_hint_tracks_pool_isolated_retry_budget_and_lifts_route_health_on_promotion() {
+    let _guard = crate::test_env_guard();
+    let (runtime, clock) = fixture();
+    let account = "dynamic-hint-account";
+    let model = "m-hint";
+    super::super::route_quality::clear_route_quality_for_tests();
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::Untracked
+    );
+
+    // Overload on pool-a three times so route health drops to 0.
+    for _ in 0..3 {
+        let mut p = runtime
+            .select("pool-a", model, &[account.to_owned()], &[], 0, true)
+            .unwrap();
+        p.record_overload(None);
+        drop(p);
+        assert_eq!(
+            runtime.circuit_hint(account, model),
+            DynamicCircuitHint::CoolingDown
+        );
+        clock.set(open_until(&runtime, account, model));
+    }
+    assert_eq!(super::super::route_quality::route_health_score(account), 0);
+
+    // Draining an unrelated pool-b does not strip pool-a's spare retry budget.
+    for _ in 0..3 {
+        runtime.reserve_retry("pool-b", model).unwrap().commit();
+    }
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::ProbeDue {
+            has_spare_retry_budget: true
+        }
+    );
+
+    // Consuming 2 retry tokens from pool-a leaves 5 units (< 10), throttling canary probing.
+    runtime.reserve_retry("pool-a", model).unwrap().commit();
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::ProbeDue {
+            has_spare_retry_budget: true
+        }
+    );
+    runtime.reserve_retry("pool-a", model).unwrap().commit();
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::ProbeDue {
+            has_spare_retry_budget: false
+        }
+    );
+
+    // HalfOpen probe is reported as Recovering { successes: 0, saturated: true }.
+    let mut probe = runtime
+        .select("pool-a", model, &[account.to_owned()], &[], 0, true)
+        .unwrap();
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::Recovering {
+            successes: 0,
+            saturated: true
+        }
+    );
+    probe.record_success();
+    drop(probe);
+    let recovery_since = clock.millis();
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::Recovering {
+            successes: 0,
+            saturated: false
+        }
+    );
+
+    // Record 3 successes without advancing past RECOVERY_MS, then promote to Healthy.
+    for _ in 0..3 {
+        let mut p = runtime
+            .select("pool-a", model, &[account.to_owned()], &[], 0, true)
+            .unwrap();
+        p.record_success();
+        drop(p);
+    }
+    clock.set(recovery_since + RECOVERY_MS);
+    assert_eq!(
+        runtime.circuit_hint(account, model),
+        DynamicCircuitHint::Healthy
+    );
+    // Trigger promotion in select_with_order; route health lifts to >= 92.
+    let permit = runtime
+        .select("pool-a", model, &[account.to_owned()], &[], 0, true)
+        .unwrap();
+    drop(permit);
+    assert!(super::super::route_quality::route_health_score(account) >= 92);
 }

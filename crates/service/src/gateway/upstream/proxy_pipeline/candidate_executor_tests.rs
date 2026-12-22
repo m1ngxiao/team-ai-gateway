@@ -147,6 +147,41 @@ fn bound_session_inflight_backoff_does_not_invite_tight_retry_loops() {
 }
 
 #[test]
+fn pool_inflight_backoff_does_not_invite_tight_retry_loops() {
+    let _held_a = crate::gateway::acquire_account_inflight("acc-pool-inflight-a");
+    let _held_b = crate::gateway::acquire_account_inflight("acc-pool-inflight-b");
+    let (remaining, temporary) = prepare_initial_candidates(
+        candidate_accounts(&["acc-pool-inflight-a", "acc-pool-inflight-b"]),
+        true,
+        None,
+        None,
+        1,
+    );
+
+    assert!(remaining.is_empty());
+    let temporary = temporary.expect("pool inflight");
+    assert_eq!(temporary.reason, "account_pool_inflight");
+    assert!(temporary.retry_after_secs >= 5);
+
+    let mut noted = None;
+    super::note_temporary_unavailable(&mut noted, "acc-pool-inflight-a", None, "account_pool_inflight");
+    let noted = noted.expect("noted pool inflight");
+    assert_eq!(noted.reason, "account_pool_inflight");
+    assert!(noted.retry_after_secs >= 5);
+
+    let mut noted_dynamic_cooldown = None;
+    super::note_temporary_unavailable(
+        &mut noted_dynamic_cooldown,
+        "acc-pool-inflight-a",
+        Some(4),
+        "account_pool_cooldown",
+    );
+    let noted_dynamic_cooldown = noted_dynamic_cooldown.expect("noted dynamic cooldown");
+    assert_eq!(noted_dynamic_cooldown.reason, "account_pool_cooldown");
+    assert_eq!(noted_dynamic_cooldown.retry_after_secs, 4);
+}
+
+#[test]
 fn nonportable_bound_session_is_rotated_to_binding_before_one_send() {
     let _guard = crate::test_env_guard();
     let _cooldown_reset = CooldownReset;

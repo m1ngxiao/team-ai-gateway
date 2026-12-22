@@ -110,3 +110,58 @@ fn record_route_overload_penalizes_health_score_and_clamps_at_zero() {
     record_route_overload("acc_overload");
     assert_eq!(route_health_score("acc_overload"), 0);
 }
+
+#[test]
+fn degraded_route_health_decays_toward_default_with_half_life_while_high_scores_stay() {
+    let _guard = crate::test_env_guard();
+    clear_route_quality_for_tests();
+    let previous = std::env::var(ROUTE_HEALTH_HALF_LIFE_SECS_ENV).ok();
+    std::env::remove_var(ROUTE_HEALTH_HALF_LIFE_SECS_ENV);
+
+    let t0 = now_ts();
+    record_route_overload_at("acc_decay", t0);
+    record_route_overload_at("acc_decay", t0);
+    record_route_overload_at("acc_decay", t0);
+    assert_eq!(route_health_score_at("acc_decay", t0), 0);
+    assert_eq!(route_health_score_at("acc_decay", t0 + 180), 50);
+    assert_eq!(route_health_score_at("acc_decay", t0 + 360), 75);
+    assert_eq!(route_health_score_at("acc_decay", t0 + 1260), 100);
+
+    for _ in 0..10 {
+        record_route_quality_at("acc_high", 200, t0);
+    }
+    assert_eq!(route_health_score_at("acc_high", t0), 140);
+    assert_eq!(route_health_score_at("acc_high", t0 + 3600), 140);
+
+    if let Some(value) = previous {
+        std::env::set_var(ROUTE_HEALTH_HALF_LIFE_SECS_ENV, value);
+    }
+}
+
+#[test]
+fn recovery_success_boosts_degraded_health_and_healthy_promotion_lifts_floor() {
+    let _guard = crate::test_env_guard();
+    clear_route_quality_for_tests();
+    let t0 = now_ts();
+    record_route_overload_at("acc_boost", t0);
+    assert_eq!(route_health_score_at("acc_boost", t0), 65);
+    record_route_quality_at("acc_boost", 200, t0);
+    assert_eq!(route_health_score_at("acc_boost", t0), 81);
+    record_route_quality_at("acc_boost", 200, t0);
+    assert_eq!(route_health_score_at("acc_boost", t0), 97);
+    record_route_quality_at("acc_boost", 200, t0);
+    assert_eq!(route_health_score_at("acc_boost", t0), 113);
+    // At or above 100, successes revert to +4.
+    record_route_quality_at("acc_boost", 200, t0);
+    assert_eq!(route_health_score_at("acc_boost", t0), 117);
+
+    record_route_overload_at("acc_promote", t0);
+    record_route_overload_at("acc_promote", t0);
+    record_route_overload_at("acc_promote", t0);
+    assert_eq!(route_health_score_at("acc_promote", t0), 0);
+    record_route_recovery_healthy_at("acc_promote", t0);
+    assert_eq!(route_health_score_at("acc_promote", t0), 92);
+    // Promotion never lowers an already higher score.
+    record_route_recovery_healthy_at("acc_boost", t0);
+    assert_eq!(route_health_score_at("acc_boost", t0), 117);
+}

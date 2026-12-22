@@ -517,17 +517,23 @@ pub(crate) fn apply_candidate_rotation_with_quota(
     if quota_aware {
         if let (Some(routing), Some(snapshot)) = (routing, quota_snapshot) {
             if let Some(binding) = routing.existing_binding.as_ref() {
-                if let Some(target_index) =
-                    super::quota_aware::rebalance_target(candidates, binding, snapshot, now_ts())
-                {
-                    if target_index > 0 {
-                        candidates.rotate_left(target_index);
+                if routing.source.allows_initial_binding_create() {
+                    if let Some(target_index) = super::quota_aware::rebalance_target_for_model(
+                        candidates,
+                        binding,
+                        snapshot,
+                        model_for_log,
+                        now_ts(),
+                    ) {
+                        if target_index > 0 {
+                            candidates.rotate_left(target_index);
+                        }
+                        return CandidateRotationPlan {
+                            source: CandidateRotationSource::QuotaAwareRebalance,
+                            strategy_label: "quota_aware_rebalance",
+                            strategy_applied: true,
+                        };
                     }
-                    return CandidateRotationPlan {
-                        source: CandidateRotationSource::QuotaAwareRebalance,
-                        strategy_label: "quota_aware_rebalance",
-                        strategy_applied: true,
-                    };
                 }
                 if routing.binding_selected {
                     return CandidateRotationPlan {
@@ -751,6 +757,13 @@ pub(crate) fn record_conversation_binding_terminal_response(
                 )
                 .map(|updated| {
                     if updated {
+                        super::quota_aware::record_binding_account_switch(
+                            next.platform_key_hash.as_str(),
+                            next.conversation_id.as_str(),
+                            next.account_id.as_str(),
+                            next.thread_epoch,
+                            now,
+                        );
                         ConversationBindingWrite::Rebound
                     } else {
                         ConversationBindingWrite::Conflict

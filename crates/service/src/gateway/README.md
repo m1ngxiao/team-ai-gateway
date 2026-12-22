@@ -223,6 +223,14 @@
 - 更接近“同一平台密钥、同一模型下的均衡轮询”
 - 不同 key、不同模型之间的轮询状态互相隔离
 
+### 自适应恢复与 `quota_aware` 动态权重回升
+
+当某个账号因上游 `server_is_overloaded` 触发临时退避与健康分扣减时，网关通过三层协同机制避免其长期被锁死在 0 流量：
+
+- **健康分时间衰减与恢复加速（`routing/route_quality.rs`）**：低于默认健康分 `100` 的扣分缺口会按半衰期自动向 `100` 衰减（默认 `180` 秒，可通过 `CODEXMANAGER_ROUTE_HEALTH_HALF_LIFE_SECS` 配置，最小 `10` 秒）；高于 `100` 的健康分不会向下衰减。当有效健康分低于 `100` 时，`2xx` 响应加分由 `+4` 提升为 `+16`；当动态熔断器从过载后 `Recovering` 晋升为 `Healthy` 时，健康分会自动抬升至不低于 `92`。
+- **AIMD 渐进并发爬坡与预算门控探活（`routing/dynamic_pool.rs`）**：仅对经历过真实过载（`backoff_level > 0`）的熔断器在 `Recovering` 阶段按连续成功次数渐进放开并发上限（`4 -> 8 -> CODEXMANAGER_DYNAMIC_RECOVERY_LIMIT -> 完整账号上限`）；冷启动（`backoff_level == 0`）仍沿用 `CODEXMANAGER_DYNAMIC_RECOVERY_LIMIT`。`Open` 退避到期后，仅在触发过载的同池剩余重试预算不低于 `2 * retry_cost` 时，才向 `quota_aware` 提供低惩罚的 `ProbeDue` 探活提示，防止持续过载期间耗尽重试令牌。
+- **活跃会话大额差再平衡（`routing/quota_aware.rs` / `routing/conversation_binding.rs`）**：普通小幅额度差仍需会话空闲超过 `CODEXMANAGER_QUOTA_AWARE_REBALANCE_IDLE_SECS`（默认 `1800` 秒）；当剩余额度差达到 `CODEXMANAGER_QUOTA_AWARE_ACTIVE_REBALANCE_MIN_REMAINING_GAIN_PERCENT`（默认 `20.0`）且会话已在当前绑定账号稳定停留至少 `CODEXMANAGER_QUOTA_AWARE_ACTIVE_REBALANCE_MIN_DWELL_SECS`（默认 `300` 秒，由创建时间与内存内切号记录共同约束防抖）时，只要目标账号健康且未饱和，即可将活跃便携会话迁移至高余量账号；携带 `previous_response_id` 的 `*ExistingOnly` 会话不会触发该迁移。
+
 ### `/v1/responses` 额度切号预检
 
 - 上游在 HTTP `200` 的 SSE 正文里返回明确额度错误时，网关只会在实际文本、工具调用等语义事件交付前透明切换账号

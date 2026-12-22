@@ -15,6 +15,7 @@ const ENV_RECOVERY_LIMIT: &str = "CODEXMANAGER_DYNAMIC_RECOVERY_LIMIT";
 const DEFAULT_RECOVERY_LIMIT: usize = 8;
 const MAX_RECOVERY_LIMIT: usize = 64;
 const MODEL_OVERLOAD_BASE_MS: u64 = 3_000;
+const HALF_OPEN_RETRY_AFTER_SECS: u64 = 3;
 const RECOVERY_MS: u64 = 30_000;
 const RECOVERY_SUCCESSES: u32 = 3;
 const RESET_BACKOFF_MS: u64 = 300_000;
@@ -123,6 +124,7 @@ struct Circuit {
     backoff_level: u32,
     inflight: usize,
     last_used: u64,
+    last_overload_pool: Option<PoolKey>,
 }
 impl Circuit {
     fn new(now: u64) -> Self {
@@ -134,12 +136,32 @@ impl Circuit {
             backoff_level: 0,
             inflight: 0,
             last_used: now,
+            last_overload_pool: None,
         }
     }
-    fn promote_stable_recovery(&mut self, now: u64) {
+    fn recovering_inflight_cap(&self) -> usize {
+        self.recovering_inflight_cap_with_limit(recovery_limit())
+    }
+    fn recovering_inflight_cap_with_limit(&self, max_cap: usize) -> usize {
+        if self.backoff_level == 0 {
+            return max_cap;
+        }
+        let Phase::Recovering { successes, .. } = self.phase else {
+            return max_cap;
+        };
+        let ramped = match successes {
+            0 => 4,
+            1 => 8,
+            _ => max_cap,
+        };
+        ramped.min(max_cap).max(1)
+    }
+    fn promote_stable_recovery(&mut self, now: u64) -> bool {
+        let mut promoted = false;
         if let Phase::Recovering { since, successes } = self.phase {
             if now.saturating_sub(since) >= RECOVERY_MS && successes >= RECOVERY_SUCCESSES {
                 self.phase = Phase::Healthy { since, successes };
+                promoted = self.backoff_level > 0;
             }
         }
         if let Phase::Healthy { since, successes } = self.phase {
@@ -147,6 +169,7 @@ impl Circuit {
                 self.backoff_level = 0;
             }
         }
+        promoted
     }
 }
 struct PoolState {
@@ -275,6 +298,7 @@ impl DynamicAccountPermit {
                     circuit.phase = Phase::Open {
                         until: now.saturating_add(cooldown),
                     };
+                    circuit.last_overload_pool = Some(self.pool_key.clone());
                     true
                 }
             };
@@ -295,36 +319,41 @@ impl DynamicAccountPermit {
         }
         self.completed = true;
         let now = self.runtime.clock.millis();
-        let mut state = crate::lock_utils::lock_recover(&self.runtime.state, "dynamic_pool");
-        let Some(circuit) = state.circuits.get_mut(&self.key) else {
-            return;
+        let promoted = {
+            let mut state = crate::lock_utils::lock_recover(&self.runtime.state, "dynamic_pool");
+            let Some(circuit) = state.circuits.get_mut(&self.key) else {
+                return;
+            };
+            circuit.last_used = now;
+            if circuit.generation != self.generation {
+                return;
+            }
+            match circuit.phase {
+                Phase::HalfOpen { owner } if owner == self.owner => {
+                    circuit.phase = Phase::Recovering {
+                        since: now,
+                        successes: 0,
+                    };
+                }
+                Phase::Recovering { since, successes } => {
+                    circuit.phase = Phase::Recovering {
+                        since,
+                        successes: successes.saturating_add(1),
+                    };
+                }
+                Phase::Healthy { since, successes } => {
+                    circuit.phase = Phase::Healthy {
+                        since,
+                        successes: successes.saturating_add(1),
+                    };
+                }
+                _ => {}
+            }
+            circuit.promote_stable_recovery(now)
         };
-        circuit.last_used = now;
-        if circuit.generation != self.generation {
-            return;
+        if promoted {
+            super::route_quality::record_route_recovery_healthy(&self.key.account);
         }
-        match circuit.phase {
-            Phase::HalfOpen { owner } if owner == self.owner => {
-                circuit.phase = Phase::Recovering {
-                    since: now,
-                    successes: 0,
-                };
-            }
-            Phase::Recovering { since, successes } => {
-                circuit.phase = Phase::Recovering {
-                    since,
-                    successes: successes.saturating_add(1),
-                };
-            }
-            Phase::Healthy { since, successes } => {
-                circuit.phase = Phase::Healthy {
-                    since,
-                    successes: successes.saturating_add(1),
-                };
-            }
-            _ => {}
-        }
-        circuit.promote_stable_recovery(now);
     }
 }
 impl Drop for DynamicAccountPermit {
@@ -468,94 +497,115 @@ impl Runtime {
         prefer_input_order: bool,
     ) -> Option<DynamicAccountPermit> {
         let now = self.clock.millis();
-        let mut state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
-        state.maintain(now);
-        let pool_key = PoolKey::new(pool, model);
-        state.pool_mut(pool_key.clone(), now)?;
-        let exclusions = excluded_accounts
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
-        let mut unique = HashSet::new();
-        let mut eligible = Vec::new();
-        for (rank, account) in eligible_accounts.iter().enumerate() {
-            if exclusions.contains(account.as_str()) || !unique.insert(account.as_str()) {
-                continue;
+        let mut promoted_accounts = Vec::new();
+        let permit = {
+            let mut state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
+            state.maintain(now);
+            let pool_key = PoolKey::new(pool, model);
+            if state.pool_mut(pool_key.clone(), now).is_none() {
+                return None;
             }
-            let key = CircuitKey {
-                account: account.clone(),
-                model: model.to_owned(),
-            };
-            if !state.circuits.contains_key(&key) && state.circuits.len() >= MAX_CIRCUITS {
-                continue;
-            }
-            let circuit = state
-                .circuits
-                .entry(key)
-                .or_insert_with(|| Circuit::new(now));
-            circuit.last_used = now;
-            circuit.promote_stable_recovery(now);
-            let model_probe_priority = match circuit.phase {
-                // Expired probes get a separate priority lane. Selecting only
-                // healthy accounts would otherwise starve recovery indefinitely.
-                Phase::Open { until } if allow_probe && now >= until => 0,
-                Phase::Healthy { .. } => 1,
-                Phase::Recovering { .. } if circuit.inflight < recovery_limit() => 1,
-                _ => continue,
-            };
-            let probe_priority = model_probe_priority;
-            eligible.push((account.clone(), probe_priority, rank));
-        }
-        let pool_state = state.pools.get_mut(&pool_key).expect("reserved pool state");
-        let (guard, inflight_before) = select_and_acquire_account_inflight(|counts| {
-            eligible
+            let exclusions = excluded_accounts
                 .iter()
-                .filter(|(account, _, _)| {
-                    account_limit == 0 || counts.get(account).copied().unwrap_or(0) < account_limit
-                })
-                .min_by_key(|(account, probe_priority, rank)| {
-                    (
-                        *probe_priority,
-                        if prefer_input_order { *rank } else { 0 },
-                        counts.get(account).copied().unwrap_or(0),
-                        pool_state
-                            .last_selected
-                            .as_ref()
-                            .is_some_and(|last| account <= last),
-                        account.as_str(),
-                    )
-                })
-                .map(|(account, _, _)| account.clone())
-        })?;
-        // The selected ID is carried by the guard; avoid another load read.
-        let account = guard.account_id().to_owned();
-        pool_state.last_selected = Some(account.clone());
-        pool_state.active_permits += 1;
-        state.next_owner = state.next_owner.wrapping_add(1);
-        let owner = state.next_owner;
-        let key = CircuitKey {
-            account,
-            model: model.to_owned(),
+                .map(String::as_str)
+                .collect::<HashSet<_>>();
+            let mut unique = HashSet::new();
+            let mut eligible = Vec::new();
+            for (rank, account) in eligible_accounts.iter().enumerate() {
+                if exclusions.contains(account.as_str()) || !unique.insert(account.as_str()) {
+                    continue;
+                }
+                let key = CircuitKey {
+                    account: account.clone(),
+                    model: model.to_owned(),
+                };
+                if !state.circuits.contains_key(&key) && state.circuits.len() >= MAX_CIRCUITS {
+                    continue;
+                }
+                let circuit = state
+                    .circuits
+                    .entry(key)
+                    .or_insert_with(|| Circuit::new(now));
+                circuit.last_used = now;
+                if circuit.promote_stable_recovery(now) {
+                    promoted_accounts.push(account.clone());
+                }
+                let model_probe_priority = match circuit.phase {
+                    // Expired probes get a separate priority lane. Selecting only
+                    // healthy accounts would otherwise starve recovery indefinitely.
+                    Phase::Open { until } if allow_probe && now >= until => 0,
+                    Phase::Healthy { .. } => 1,
+                    Phase::Recovering { .. }
+                        if circuit.inflight < circuit.recovering_inflight_cap() =>
+                    {
+                        1
+                    }
+                    _ => continue,
+                };
+                let probe_priority = model_probe_priority;
+                eligible.push((account.clone(), probe_priority, rank));
+            }
+            let last_selected = state
+                .pools
+                .get(&pool_key)
+                .expect("reserved pool state")
+                .last_selected
+                .clone();
+            let selected = select_and_acquire_account_inflight(|counts| {
+                eligible
+                    .iter()
+                    .filter(|(account, _, _)| {
+                        account_limit == 0
+                            || counts.get(account).copied().unwrap_or(0) < account_limit
+                    })
+                    .min_by_key(|(account, probe_priority, rank)| {
+                        (
+                            *probe_priority,
+                            if prefer_input_order { *rank } else { 0 },
+                            counts.get(account).copied().unwrap_or(0),
+                            last_selected.as_ref().is_some_and(|last| account <= last),
+                            account.as_str(),
+                        )
+                    })
+                    .map(|(account, _, _)| account.clone())
+            });
+            selected.map(|(guard, inflight_before)| {
+                // The selected ID is carried by the guard; avoid another load read.
+                let account = guard.account_id().to_owned();
+                let pool_state = state.pools.get_mut(&pool_key).expect("reserved pool state");
+                pool_state.last_selected = Some(account.clone());
+                pool_state.active_permits += 1;
+                state.next_owner = state.next_owner.wrapping_add(1);
+                let owner = state.next_owner;
+                let key = CircuitKey {
+                    account,
+                    model: model.to_owned(),
+                };
+                let circuit = state
+                    .circuits
+                    .get_mut(&key)
+                    .expect("selected eligible circuit");
+                if matches!(circuit.phase, Phase::Open { .. }) {
+                    circuit.phase = Phase::HalfOpen { owner };
+                }
+                circuit.inflight += 1;
+                DynamicAccountPermit {
+                    runtime: self.clone(),
+                    key,
+                    pool_key,
+                    generation: circuit.generation,
+                    owner,
+                    phase: circuit.phase.name(),
+                    inflight_before,
+                    completed: false,
+                    account_guard: Some(guard),
+                }
+            })
         };
-        let circuit = state
-            .circuits
-            .get_mut(&key)
-            .expect("selected eligible circuit");
-        if matches!(circuit.phase, Phase::Open { .. }) {
-            circuit.phase = Phase::HalfOpen { owner };
+        for account in promoted_accounts {
+            super::route_quality::record_route_recovery_healthy(&account);
         }
-        circuit.inflight += 1;
-        Some(DynamicAccountPermit {
-            runtime: self.clone(),
-            key,
-            pool_key,
-            generation: circuit.generation,
-            owner,
-            phase: circuit.phase.name(),
-            inflight_before,
-            completed: false,
-            account_guard: Some(guard),
-        })
+        permit
     }
 
     fn credit_first(&self, pool: &str, model: &str) {
@@ -595,6 +645,15 @@ fn jittered_cooldown(base: u64, key: &CircuitKey, generation: u64) -> u64 {
     base.saturating_mul(8_000 + hasher.finish() % 4_001) / 10_000
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DynamicCircuitHint {
+    Untracked,
+    CoolingDown,
+    ProbeDue { has_spare_retry_budget: bool },
+    Recovering { successes: u32, saturated: bool },
+    Healthy,
+}
+
 impl Runtime {
     fn is_account_quarantined(&self, _account_id: &str) -> bool {
         false
@@ -612,6 +671,78 @@ impl Runtime {
                 || matches!(circuit.phase, Phase::HalfOpen { .. })
         })
     }
+
+    fn account_model_retry_after_secs(&self, account_id: &str, model: &str) -> Option<u64> {
+        let now = self.clock.millis();
+        let state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
+        let key = CircuitKey {
+            account: account_id.to_owned(),
+            model: model.to_owned(),
+        };
+        state.circuits.get(&key).and_then(|circuit| match circuit.phase {
+            Phase::Open { until } if now < until => Some((until - now).div_ceil(1_000).max(1)),
+            Phase::HalfOpen { .. } => Some(HALF_OPEN_RETRY_AFTER_SECS),
+            _ => None,
+        })
+    }
+
+    fn circuit_hint(&self, account_id: &str, model: &str) -> DynamicCircuitHint {
+        let now = self.clock.millis();
+        let state = crate::lock_utils::lock_recover(&self.state, "dynamic_pool");
+        let key = CircuitKey {
+            account: account_id.to_owned(),
+            model: model.to_owned(),
+        };
+        let Some(circuit) = state.circuits.get(&key) else {
+            return DynamicCircuitHint::Untracked;
+        };
+        if circuit.backoff_level == 0 {
+            return DynamicCircuitHint::Untracked;
+        }
+        match circuit.phase {
+            Phase::Open { until } if now < until => DynamicCircuitHint::CoolingDown,
+            Phase::Open { .. } => {
+                let min_units = retry_cost().saturating_mul(2);
+                let has_spare_retry_budget = circuit
+                    .last_overload_pool
+                    .as_ref()
+                    .and_then(|pk| state.pools.get(pk))
+                    .map(|p| p.retry_units >= min_units)
+                    .unwrap_or(true);
+                DynamicCircuitHint::ProbeDue {
+                    has_spare_retry_budget,
+                }
+            }
+            Phase::HalfOpen { .. } => DynamicCircuitHint::Recovering {
+                successes: 0,
+                saturated: true,
+            },
+            Phase::Recovering { since, successes } => {
+                if now.saturating_sub(since) >= RECOVERY_MS && successes >= RECOVERY_SUCCESSES {
+                    DynamicCircuitHint::Healthy
+                } else {
+                    DynamicCircuitHint::Recovering {
+                        successes,
+                        saturated: circuit.inflight >= circuit.recovering_inflight_cap(),
+                    }
+                }
+            }
+            Phase::Healthy { .. } => DynamicCircuitHint::Healthy,
+        }
+    }
+}
+
+pub(crate) fn account_model_circuit_hint(
+    account_id: &str,
+    model: Option<&str>,
+) -> DynamicCircuitHint {
+    if !enabled() {
+        return DynamicCircuitHint::Untracked;
+    }
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return DynamicCircuitHint::Untracked;
+    };
+    runtime().circuit_hint(account_id, model)
 }
 
 pub(crate) fn is_account_quarantined(account_id: &str) -> bool {
@@ -620,6 +751,13 @@ pub(crate) fn is_account_quarantined(account_id: &str) -> bool {
 
 pub(crate) fn is_account_model_in_cooldown(account_id: &str, model: &str) -> bool {
     runtime().is_account_model_in_cooldown(account_id, model)
+}
+
+pub(crate) fn account_model_retry_after_secs(account_id: &str, model: &str) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    runtime().account_model_retry_after_secs(account_id, model)
 }
 
 /// Call exactly once, immediately before the first generation POST is sent.

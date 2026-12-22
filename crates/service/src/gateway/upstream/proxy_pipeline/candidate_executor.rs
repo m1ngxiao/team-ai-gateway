@@ -207,6 +207,8 @@ fn account_has_inflight_capacity(account_id: &str, account_max_inflight: usize) 
 
 /// Keeps the one-send safety rule for non-replayable requests without treating
 /// cooldown or preflight capacity failures as an attempted upstream request.
+const INFLIGHT_RETRY_AFTER_SECS: u64 = 5;
+
 fn prepare_initial_candidates(
     candidates: Vec<(Account, Token)>,
     single_send_mode: bool,
@@ -270,7 +272,7 @@ fn prepare_initial_candidates(
                 VecDeque::new(),
                 Some(CandidateTemporaryUnavailable {
                     account_id: bound_account_id.to_string(),
-                    retry_after_secs: 5,
+                    retry_after_secs: INFLIGHT_RETRY_AFTER_SECS,
                     reason: "bound_account_inflight",
                     low_quota_reset_at: None,
                 }),
@@ -310,7 +312,7 @@ fn prepare_initial_candidates(
             VecDeque::new(),
             Some(CandidateTemporaryUnavailable {
                 account_id,
-                retry_after_secs: cooldown.unwrap_or(1),
+                retry_after_secs: cooldown.unwrap_or(INFLIGHT_RETRY_AFTER_SECS),
                 reason: if cooldown.is_some() {
                     "account_pool_cooldown"
                 } else {
@@ -337,15 +339,17 @@ fn prepare_initial_candidates(
 fn note_temporary_unavailable(
     temporary: &mut Option<CandidateTemporaryUnavailable>,
     account_id: &str,
+    fallback_retry_after_secs: Option<u64>,
     reason: &'static str,
 ) {
     if temporary.is_some() {
         return;
     }
-    let mut retry_after_secs =
-        super::super::super::account_cooldown_remaining_secs(account_id).unwrap_or(1);
-    if reason == "bound_account_inflight" {
-        retry_after_secs = retry_after_secs.max(5);
+    let mut retry_after_secs = super::super::super::account_cooldown_remaining_secs(account_id)
+        .or(fallback_retry_after_secs)
+        .unwrap_or(1);
+    if matches!(reason, "bound_account_inflight" | "account_pool_inflight") {
+        retry_after_secs = retry_after_secs.max(INFLIGHT_RETRY_AFTER_SECS);
     }
     *temporary = Some(CandidateTemporaryUnavailable {
         account_id: account_id.to_string(),
@@ -737,6 +741,7 @@ pub(in super::super) fn execute_candidate_sequence(
                 note_temporary_unavailable(
                     &mut temporary_unavailable,
                     account.id.as_str(),
+                    None,
                     if bound_account_unavailable {
                         "bound_account_cooldown"
                     } else {
@@ -764,6 +769,7 @@ pub(in super::super) fn execute_candidate_sequence(
                         note_temporary_unavailable(
                             &mut temporary_unavailable,
                             account.id.as_str(),
+                            None,
                             if bound_account_unavailable {
                                 "bound_account_cooldown"
                             } else {
@@ -783,6 +789,7 @@ pub(in super::super) fn execute_candidate_sequence(
                         note_temporary_unavailable(
                             &mut temporary_unavailable,
                             account.id.as_str(),
+                            None,
                             if bound_account_unavailable {
                                 "bound_account_inflight"
                             } else {
@@ -859,9 +866,13 @@ pub(in super::super) fn execute_candidate_sequence(
             if attempted_account_ids.is_empty() {
                 let bound_account_unavailable =
                     single_send_mode && bound_account_id.as_deref() == Some(account.id.as_str());
+                let dynamic_retry_after_secs = cooldown_skip
+                    .then(|| dynamic_pool::account_model_retry_after_secs(&account.id, effective_model))
+                    .flatten();
                 note_temporary_unavailable(
                     &mut temporary_unavailable,
                     account.id.as_str(),
+                    dynamic_retry_after_secs,
                     match (cooldown_skip, bound_account_unavailable) {
                         (true, true) => "bound_account_cooldown",
                         (true, false) => "account_pool_cooldown",

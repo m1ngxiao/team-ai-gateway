@@ -1832,3 +1832,85 @@ fn aggressive_mode_can_failover_across_three_accounts_under_dynamic_pool() {
     assert_eq!(unique_auths.len(), 3, "each failover must switch to a fresh account");
     assert!(result.body.contains("synthetic backup ok"), "{}", result.body);
 }
+
+#[test]
+fn quota_aware_overloaded_high_quota_account_probes_and_ramps_back() {
+    let _lock = test_env_guard();
+    let _dynamic = EnvGuard::set("CODEXMANAGER_DYNAMIC_OVERLOAD_ENABLED", "true");
+    let _route = EnvGuard::set("CODEXMANAGER_ROUTE_STRATEGY", "quota_aware");
+    let _cache = EnvGuard::set("CODEXMANAGER_QUOTA_AWARE_SNAPSHOT_TTL_MS", "0");
+    let tag = "quota-aware-ramp";
+    let dir = new_test_dir(tag);
+    let db = dir.join("codexmanager.db");
+    let _db = EnvGuard::set("CODEXMANAGER_DB_PATH", db.to_str().unwrap());
+    let storage = Storage::open(&db).unwrap();
+    storage.init().unwrap();
+    seed(&storage, tag, 2);
+    let now = now_ts();
+    for (index, used_percent) in [(0usize, 23.0), (1usize, 79.0)] {
+        storage
+            .insert_usage_snapshot(&UsageSnapshotRecord {
+                account_id: format!("synthetic-{tag}-{index}"),
+                used_percent: Some(used_percent),
+                window_minutes: Some(300),
+                resets_at: None,
+                secondary_used_percent: Some(used_percent),
+                secondary_window_minutes: Some(10_080),
+                secondary_resets_at: None,
+                credits_json: None,
+                captured_at: now + 1,
+            })
+            .unwrap();
+    }
+    let mock = DynamicMock::start(move |ordinal, mut stream| {
+        if ordinal == 0 {
+            write_synthetic_sse(&mut stream, &overload());
+        } else {
+            write_synthetic_sse(&mut stream, &completed(false));
+        }
+    });
+    let _upstream = EnvGuard::set(
+        "CODEXMANAGER_UPSTREAM_BASE_URL",
+        &format!("http://{}/backend-api/codex", mock.addr),
+    );
+    let _proxy = EnvGuard::set("CODEXMANAGER_UPSTREAM_PROXY_URL", "");
+    let server = TestServer::start();
+
+    let acc0 = format!("synthetic-{tag}-0");
+    let acc1 = format!("synthetic-{tag}-1");
+
+    // Request 1 starts on high-quota acc-0, receives overload, fails over transparently to acc-1.
+    let r1 = post_synthetic_body(&server.addr, KEY, body_with_cache("qa-ramp-1"));
+    assert_eq!(r1.0, 200, "{r1:?}");
+    assert!(r1.1.contains("synthetic backup ok"), "{r1:?}");
+    assert!(!r1.1.contains("server_is_overloaded"), "{r1:?}");
+    wait_for_gateway_idle(&server.addr);
+    assert_eq!(mock.seen.lock().unwrap().len(), 2);
+
+    // Request 2 while acc-0 is CoolingDown routes directly to acc-1 with a single upstream POST.
+    let r2 = post_synthetic_body(&server.addr, KEY, body_with_cache("qa-ramp-2"));
+    assert_eq!(r2.0, 200, "{r2:?}");
+    assert!(r2.1.contains("synthetic backup ok"), "{r2:?}");
+    wait_for_gateway_idle(&server.addr);
+    assert_eq!(mock.seen.lock().unwrap().len(), 3);
+
+    // Wait past level-1 jittered backoff (2.4..=3.6s) so acc-0 becomes ProbeDue.
+    thread::sleep(Duration::from_millis(3_800));
+
+    // Request 3 probes acc-0 and succeeds (Recovering); Request 4 stays ramped on acc-0.
+    for cache_key in ["qa-ramp-3", "qa-ramp-4"] {
+        let resp = post_synthetic_body(&server.addr, KEY, body_with_cache(cache_key));
+        assert_eq!(resp.0, 200, "{resp:?}");
+        assert!(resp.1.contains("synthetic backup ok"), "{resp:?}");
+        wait_for_gateway_idle(&server.addr);
+    }
+
+    drop(server);
+    let seen = mock.finish();
+    assert_eq!(seen.len(), 5, "expected 5 upstream POSTs: {seen:?}");
+    assert!(seen[0].ends_with(&acc0), "req1 primary must hit acc0: {seen:?}");
+    assert!(seen[1].ends_with(&acc1), "req1 failover must hit acc1: {seen:?}");
+    assert!(seen[2].ends_with(&acc1), "req2 during cooldown must hit acc1: {seen:?}");
+    assert!(seen[3].ends_with(&acc0), "req3 after backoff must probe acc0: {seen:?}");
+    assert!(seen[4].ends_with(&acc0), "req4 must keep ramping on acc0: {seen:?}");
+}

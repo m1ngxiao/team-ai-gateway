@@ -297,3 +297,202 @@ fn quota_aware_rebalance_immediately_escapes_degraded_bound_account() {
         Some(1)
     );
 }
+
+#[test]
+fn quota_aware_rebalance_moves_active_conversation_when_skew_and_dwell_exceed_thresholds() {
+    let _guard = crate::test_env_guard();
+    super::super::route_quality::clear_route_quality_for_tests();
+    super::clear_recent_binding_switches_for_tests();
+    let now = now_ts();
+    let candidates = sample_candidates(&["quota-rich", "quota-low"]);
+    let snapshot = QuotaAwareSnapshot::new([
+        ("quota-rich".to_string(), metrics(77.0, 0)),
+        ("quota-low".to_string(), metrics(21.0, 10_000_000)),
+    ]);
+    let binding = ConversationBinding {
+        platform_key_hash: "quota-skew-key".to_string(),
+        conversation_id: "quota-skew-conv".to_string(),
+        account_id: "quota-low".to_string(),
+        thread_epoch: 1,
+        thread_anchor: "quota-skew-thread".to_string(),
+        status: "active".to_string(),
+        last_model: None,
+        last_switch_reason: None,
+        created_at: now.saturating_sub(600),
+        updated_at: now.saturating_sub(30),
+        last_used_at: now.saturating_sub(30),
+    };
+
+    assert_eq!(
+        rebalance_target(candidates.as_slice(), &binding, &snapshot, now),
+        Some(0)
+    );
+}
+
+#[test]
+fn quota_aware_rebalance_keeps_active_conversation_sticky_for_modest_skew() {
+    let _guard = crate::test_env_guard();
+    super::super::route_quality::clear_route_quality_for_tests();
+    super::clear_recent_binding_switches_for_tests();
+    let now = now_ts();
+    let candidates = sample_candidates(&["quota-slightly-rich", "quota-modest"]);
+    let snapshot = QuotaAwareSnapshot::new([
+        ("quota-slightly-rich".to_string(), metrics(74.0, 0)),
+        ("quota-modest".to_string(), metrics(60.0, 10_000_000)),
+    ]);
+    let mut binding = ConversationBinding {
+        platform_key_hash: "quota-modest-key".to_string(),
+        conversation_id: "quota-modest-conv".to_string(),
+        account_id: "quota-modest".to_string(),
+        thread_epoch: 1,
+        thread_anchor: "quota-modest-thread".to_string(),
+        status: "active".to_string(),
+        last_model: None,
+        last_switch_reason: None,
+        created_at: now.saturating_sub(600),
+        updated_at: now.saturating_sub(30),
+        last_used_at: now.saturating_sub(30),
+    };
+
+    assert_eq!(
+        rebalance_target(candidates.as_slice(), &binding, &snapshot, now),
+        None
+    );
+
+    // Once idle past 1800s, the normal 10% gain threshold applies.
+    binding.created_at = now.saturating_sub(3_600);
+    binding.updated_at = now.saturating_sub(1_900);
+    binding.last_used_at = now.saturating_sub(1_900);
+    assert_eq!(
+        rebalance_target(candidates.as_slice(), &binding, &snapshot, now),
+        Some(0)
+    );
+}
+
+#[test]
+fn quota_aware_rebalance_respects_recent_binding_switch_dwell_to_prevent_flap() {
+    let _guard = crate::test_env_guard();
+    super::super::route_quality::clear_route_quality_for_tests();
+    super::clear_recent_binding_switches_for_tests();
+    let now = now_ts();
+    let candidates = sample_candidates(&["quota-rich-2", "quota-low-2"]);
+    let snapshot = QuotaAwareSnapshot::new([
+        ("quota-rich-2".to_string(), metrics(77.0, 0)),
+        ("quota-low-2".to_string(), metrics(21.0, 10_000_000)),
+    ]);
+    let binding = ConversationBinding {
+        platform_key_hash: "quota-flap-key".to_string(),
+        conversation_id: "quota-flap-conv".to_string(),
+        account_id: "quota-low-2".to_string(),
+        thread_epoch: 2,
+        thread_anchor: "quota-flap-thread".to_string(),
+        status: "active".to_string(),
+        last_model: None,
+        last_switch_reason: Some("automatic_account_switch".to_string()),
+        created_at: now.saturating_sub(3_600),
+        updated_at: now.saturating_sub(30),
+        last_used_at: now.saturating_sub(30),
+    };
+
+    super::record_binding_account_switch(
+        "quota-flap-key",
+        "quota-flap-conv",
+        "quota-low-2",
+        2,
+        now.saturating_sub(60),
+    );
+    assert_eq!(
+        rebalance_target(candidates.as_slice(), &binding, &snapshot, now),
+        None
+    );
+
+    super::record_binding_account_switch(
+        "quota-flap-key",
+        "quota-flap-conv",
+        "quota-low-2",
+        2,
+        now.saturating_sub(360),
+    );
+    assert_eq!(
+        rebalance_target(candidates.as_slice(), &binding, &snapshot, now),
+        Some(0)
+    );
+}
+
+#[test]
+fn quota_aware_circuit_hint_adjustments_throttle_or_dampen_health_deficit() {
+    use super::super::dynamic_pool::DynamicCircuitHint;
+    assert_eq!(
+        super::adjust_health_deficit_for_circuit_hint(0.80, DynamicCircuitHint::Untracked),
+        (0.80, 0.0)
+    );
+    assert_eq!(
+        super::adjust_health_deficit_for_circuit_hint(0.80, DynamicCircuitHint::Healthy),
+        (0.80, 0.0)
+    );
+    assert_eq!(
+        super::adjust_health_deficit_for_circuit_hint(0.80, DynamicCircuitHint::CoolingDown),
+        (0.80, 0.50)
+    );
+    assert_eq!(
+        super::adjust_health_deficit_for_circuit_hint(
+            1.0,
+            DynamicCircuitHint::ProbeDue {
+                has_spare_retry_budget: true
+            }
+        ),
+        (0.32, 0.0)
+    );
+    assert_eq!(
+        super::adjust_health_deficit_for_circuit_hint(
+            1.0,
+            DynamicCircuitHint::ProbeDue {
+                has_spare_retry_budget: false
+            }
+        ),
+        (1.0, 0.15)
+    );
+    assert_eq!(
+        super::adjust_health_deficit_for_circuit_hint(
+            0.80,
+            DynamicCircuitHint::Recovering {
+                successes: 0,
+                saturated: true
+            }
+        ),
+        (0.80, 0.50)
+    );
+    let (d0, p0) = super::adjust_health_deficit_for_circuit_hint(
+        1.0,
+        DynamicCircuitHint::Recovering {
+            successes: 0,
+            saturated: false,
+        },
+    );
+    let (d1, _) = super::adjust_health_deficit_for_circuit_hint(
+        1.0,
+        DynamicCircuitHint::Recovering {
+            successes: 1,
+            saturated: false,
+        },
+    );
+    let (d2, _) = super::adjust_health_deficit_for_circuit_hint(
+        1.0,
+        DynamicCircuitHint::Recovering {
+            successes: 2,
+            saturated: false,
+        },
+    );
+    let (d3, _) = super::adjust_health_deficit_for_circuit_hint(
+        1.0,
+        DynamicCircuitHint::Recovering {
+            successes: 3,
+            saturated: false,
+        },
+    );
+    assert_eq!(p0, 0.0);
+    assert!((d0 - 0.45).abs() < 1e-9);
+    assert!((d1 - 0.25).abs() < 1e-9);
+    assert!((d2 - 0.10).abs() < 1e-9);
+    assert!((d3 - 0.0).abs() < 1e-9);
+}

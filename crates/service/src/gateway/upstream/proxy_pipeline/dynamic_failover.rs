@@ -3,11 +3,20 @@
 use crate::gateway::dynamic_pool::{self, DynamicAccountPermit};
 use codexmanager_core::storage::{Account, Storage, Token};
 
+#[cfg(test)]
 fn order_quota_aware_candidates(
     candidates: &mut [(Account, Token)],
     snapshot: &crate::gateway::quota_aware::QuotaAwareSnapshot,
 ) -> bool {
-    crate::gateway::quota_aware::order_candidates(candidates, snapshot)
+    order_quota_aware_candidates_for_model(candidates, snapshot, None)
+}
+
+fn order_quota_aware_candidates_for_model(
+    candidates: &mut [(Account, Token)],
+    snapshot: &crate::gateway::quota_aware::QuotaAwareSnapshot,
+    model: Option<&str>,
+) -> bool {
+    crate::gateway::quota_aware::order_candidates_for_model(candidates, snapshot, model)
 }
 
 pub(super) struct DynamicRequestPolicy {
@@ -80,7 +89,12 @@ impl DynamicRequestPolicy {
         Ok(candidates)
     }
 
-    fn rank_candidates(&self, storage: &Storage, candidates: &mut [(Account, Token)]) -> bool {
+    fn rank_candidates(
+        &self,
+        storage: &Storage,
+        candidates: &mut [(Account, Token)],
+        effective_model: &str,
+    ) -> bool {
         let Some(snapshot) = crate::gateway::load_quota_aware_snapshot_if_enabled(
             storage,
             self.platform_key_hash.as_str(),
@@ -88,7 +102,8 @@ impl DynamicRequestPolicy {
         ) else {
             return false;
         };
-        let _ = order_quota_aware_candidates(candidates, &snapshot);
+        let _ =
+            order_quota_aware_candidates_for_model(candidates, &snapshot, Some(effective_model));
         true
     }
 
@@ -102,7 +117,7 @@ impl DynamicRequestPolicy {
     ) -> Result<Option<((Account, Token), DynamicAccountPermit)>, String> {
         for _ in 0..3 {
             let mut candidates = self.refresh(storage, request_model, effective_model)?;
-            let ranked = self.rank_candidates(storage, candidates.as_mut_slice());
+            let ranked = self.rank_candidates(storage, candidates.as_mut_slice(), effective_model);
             log::info!(
                 "event=gateway_dynamic_backup_ranked ranking={} candidates={} attempted={}",
                 if ranked { "quota_aware" } else { "in_flight" },

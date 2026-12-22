@@ -8,13 +8,21 @@ const REBALANCE_IDLE_SECS_ENV: &str = "CODEXMANAGER_QUOTA_AWARE_REBALANCE_IDLE_S
 const REBALANCE_MIN_REMAINING_GAIN_ENV: &str =
     "CODEXMANAGER_QUOTA_AWARE_REBALANCE_MIN_REMAINING_GAIN_PERCENT";
 const REBALANCE_MIN_SCORE_GAIN_ENV: &str = "CODEXMANAGER_QUOTA_AWARE_REBALANCE_MIN_SCORE_GAIN";
+const ACTIVE_REBALANCE_MIN_REMAINING_GAIN_ENV: &str =
+    "CODEXMANAGER_QUOTA_AWARE_ACTIVE_REBALANCE_MIN_REMAINING_GAIN_PERCENT";
+const ACTIVE_REBALANCE_MIN_DWELL_SECS_ENV: &str =
+    "CODEXMANAGER_QUOTA_AWARE_ACTIVE_REBALANCE_MIN_DWELL_SECS";
 const SNAPSHOT_TTL_MS_ENV: &str = "CODEXMANAGER_QUOTA_AWARE_SNAPSHOT_TTL_MS";
 
 const DEFAULT_RECENT_WINDOW_SECS: i64 = 60 * 60;
 const DEFAULT_REBALANCE_IDLE_SECS: i64 = 30 * 60;
 const DEFAULT_REBALANCE_MIN_REMAINING_GAIN: f64 = 10.0;
 const DEFAULT_REBALANCE_MIN_SCORE_GAIN: f64 = 0.08;
+const DEFAULT_ACTIVE_REBALANCE_MIN_REMAINING_GAIN: f64 = 20.0;
+const DEFAULT_ACTIVE_REBALANCE_MIN_DWELL_SECS: i64 = 5 * 60;
 const DEFAULT_SNAPSHOT_TTL_MS: u64 = 3_000;
+const RECENT_BINDING_SWITCH_TTL_SECS: i64 = 24 * 60 * 60;
+const MAX_RECENT_BINDING_SWITCHES: usize = 10_000;
 const UNKNOWN_REMAINING_PERCENT: f64 = 50.0;
 const ROUTE_HEALTH_MAX: f64 = 200.0;
 
@@ -24,7 +32,16 @@ const ACTIVE_BINDINGS_WEIGHT: f64 = 0.07;
 const INFLIGHT_WEIGHT: f64 = 0.04;
 const ROUTE_HEALTH_WEIGHT: f64 = 0.04;
 
+#[derive(Debug, Clone)]
+struct RecentBindingSwitch {
+    account_id: String,
+    thread_epoch: i64,
+    switched_at: i64,
+}
+
 static SNAPSHOT_CACHE: OnceLock<Mutex<Option<SnapshotCache>>> = OnceLock::new();
+static RECENT_BINDING_SWITCHES: OnceLock<Mutex<HashMap<(String, String), RecentBindingSwitch>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct QuotaAwareSnapshot {
@@ -124,9 +141,18 @@ impl QuotaAwareSnapshot {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn rank_candidates(
     candidates: &[(Account, Token)],
     snapshot: &QuotaAwareSnapshot,
+) -> Vec<QuotaAwareCandidateScore> {
+    rank_candidates_for_model(candidates, snapshot, None)
+}
+
+pub(crate) fn rank_candidates_for_model(
+    candidates: &[(Account, Token)],
+    snapshot: &QuotaAwareSnapshot,
+    model: Option<&str>,
 ) -> Vec<QuotaAwareCandidateScore> {
     let raw_scores = candidates
         .iter()
@@ -164,12 +190,17 @@ pub(crate) fn rank_candidates(
             let inflight_fairness = inverse_ratio(inflight as f64, max_inflight);
             let health_score = (health / ROUTE_HEALTH_MAX).clamp(0.0, 1.0);
             let health_deficit = ((100.0 - health).max(0.0) / 100.0).clamp(0.0, 1.0);
-            let quarantine_penalty = if super::dynamic_pool::is_account_quarantined(account.id.as_str()) {
-                0.40
-            } else {
-                0.0
-            };
-            let overload_penalty = health_deficit + quarantine_penalty;
+            let circuit_hint =
+                super::dynamic_pool::account_model_circuit_hint(account.id.as_str(), model);
+            let (effective_health_deficit, circuit_penalty) =
+                adjust_health_deficit_for_circuit_hint(health_deficit, circuit_hint);
+            let quarantine_penalty =
+                if super::dynamic_pool::is_account_quarantined(account.id.as_str()) {
+                    0.40
+                } else {
+                    0.0
+                };
+            let overload_penalty = effective_health_deficit + quarantine_penalty + circuit_penalty;
             QuotaAwareCandidateScore {
                 score: remaining * REMAINING_WEIGHT
                     + recent_fairness * RECENT_TOKENS_WEIGHT
@@ -183,14 +214,55 @@ pub(crate) fn rank_candidates(
         .collect()
 }
 
+fn adjust_health_deficit_for_circuit_hint(
+    health_deficit: f64,
+    hint: super::dynamic_pool::DynamicCircuitHint,
+) -> (f64, f64) {
+    use super::dynamic_pool::DynamicCircuitHint;
+    match hint {
+        DynamicCircuitHint::Untracked | DynamicCircuitHint::Healthy => (health_deficit, 0.0),
+        DynamicCircuitHint::CoolingDown => (health_deficit, 0.50),
+        DynamicCircuitHint::ProbeDue {
+            has_spare_retry_budget: true,
+        } => (health_deficit.min(0.32), 0.0),
+        DynamicCircuitHint::ProbeDue {
+            has_spare_retry_budget: false,
+        } => (health_deficit, 0.15),
+        DynamicCircuitHint::Recovering {
+            saturated: true, ..
+        } => (health_deficit, 0.50),
+        DynamicCircuitHint::Recovering {
+            successes,
+            saturated: false,
+        } => {
+            let dampener = match successes {
+                0 => 0.45,
+                1 => 0.25,
+                2 => 0.10,
+                _ => 0.0,
+            };
+            (health_deficit * dampener, 0.0)
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn order_candidates(
     candidates: &mut [(Account, Token)],
     snapshot: &QuotaAwareSnapshot,
 ) -> bool {
+    order_candidates_for_model(candidates, snapshot, None)
+}
+
+pub(crate) fn order_candidates_for_model(
+    candidates: &mut [(Account, Token)],
+    snapshot: &QuotaAwareSnapshot,
+    model: Option<&str>,
+) -> bool {
     if candidates.len() <= 1 {
         return false;
     }
-    let scores = rank_candidates(candidates, snapshot);
+    let scores = rank_candidates_for_model(candidates, snapshot, model);
     let mut indices = (0..candidates.len()).collect::<Vec<_>>();
     indices.sort_by(|left, right| {
         scores[*right]
@@ -214,36 +286,129 @@ pub(crate) fn order_candidates(
     true
 }
 
-fn is_candidate_healthy_for_rebalance(account_id: &str) -> bool {
+pub(crate) fn record_binding_account_switch(
+    platform_key_hash: &str,
+    conversation_id: &str,
+    account_id: &str,
+    thread_epoch: i64,
+    switched_at: i64,
+) {
+    let mutex = RECENT_BINDING_SWITCHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.len() >= MAX_RECENT_BINDING_SWITCHES {
+        guard.retain(|_, entry| {
+            switched_at.saturating_sub(entry.switched_at) < RECENT_BINDING_SWITCH_TTL_SECS
+        });
+        if guard.len() >= MAX_RECENT_BINDING_SWITCHES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.switched_at)
+                .map(|(key, _)| key.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+    }
+    guard.insert(
+        (platform_key_hash.to_string(), conversation_id.to_string()),
+        RecentBindingSwitch {
+            account_id: account_id.to_string(),
+            thread_epoch,
+            switched_at,
+        },
+    );
+}
+
+fn binding_account_dwell_secs(binding: &ConversationBinding, now: i64) -> i64 {
+    if binding.created_at <= 1
+        || binding.updated_at < binding.created_at
+        || binding.updated_at < binding.last_used_at
+    {
+        return now.saturating_sub(binding.last_used_at);
+    }
+    let created_age = now.saturating_sub(binding.created_at);
+    if binding.thread_epoch <= 1 {
+        return created_age;
+    }
+    let Some(mutex) = RECENT_BINDING_SWITCHES.get() else {
+        return created_age;
+    };
+    let guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let key = (
+        binding.platform_key_hash.clone(),
+        binding.conversation_id.clone(),
+    );
+    match guard.get(&key) {
+        Some(entry)
+            if entry.account_id == binding.account_id
+                && entry.thread_epoch == binding.thread_epoch =>
+        {
+            now.saturating_sub(entry.switched_at).min(created_age)
+        }
+        _ => created_age,
+    }
+}
+
+fn is_candidate_healthy_for_rebalance(account_id: &str, model: Option<&str>) -> bool {
     super::route_quality::route_health_score(account_id) >= 90
         && !super::dynamic_pool::is_account_quarantined(account_id)
         && !super::is_account_in_cooldown(account_id)
+        && !matches!(
+            super::dynamic_pool::account_model_circuit_hint(account_id, model),
+            super::dynamic_pool::DynamicCircuitHint::CoolingDown
+                | super::dynamic_pool::DynamicCircuitHint::ProbeDue { .. }
+                | super::dynamic_pool::DynamicCircuitHint::Recovering {
+                    saturated: true,
+                    ..
+                }
+        )
 }
 
+#[cfg(test)]
 pub(crate) fn rebalance_target(
     candidates: &[(Account, Token)],
     binding: &ConversationBinding,
     snapshot: &QuotaAwareSnapshot,
     now: i64,
 ) -> Option<usize> {
+    rebalance_target_for_model(candidates, binding, snapshot, None, now)
+}
+
+pub(crate) fn rebalance_target_for_model(
+    candidates: &[(Account, Token)],
+    binding: &ConversationBinding,
+    snapshot: &QuotaAwareSnapshot,
+    model: Option<&str>,
+    now: i64,
+) -> Option<usize> {
     if candidates.len() <= 1 {
         return None;
     }
-    let scores = rank_candidates(candidates, snapshot);
+    let scores = rank_candidates_for_model(candidates, snapshot, model);
     let bound_index = candidates
         .iter()
         .position(|(account, _)| account.id == binding.account_id)?;
     let bound_health = super::route_quality::route_health_score(binding.account_id.as_str());
     let bound_degraded = bound_health < 70
         || super::dynamic_pool::is_account_quarantined(binding.account_id.as_str())
-        || super::is_account_in_cooldown(binding.account_id.as_str());
+        || super::is_account_in_cooldown(binding.account_id.as_str())
+        || matches!(
+            super::dynamic_pool::account_model_circuit_hint(binding.account_id.as_str(), model),
+            super::dynamic_pool::DynamicCircuitHint::CoolingDown
+        );
     if bound_degraded {
         return scores
             .iter()
             .enumerate()
             .filter(|(index, _)| {
                 *index != bound_index
-                    && is_candidate_healthy_for_rebalance(candidates[*index].0.id.as_str())
+                    && is_candidate_healthy_for_rebalance(candidates[*index].0.id.as_str(), model)
             })
             .max_by(|(left_idx, left_score), (right_idx, right_score)| {
                 left_score
@@ -253,17 +418,37 @@ pub(crate) fn rebalance_target(
             })
             .map(|(index, _)| index);
     }
-    if now.saturating_sub(binding.last_used_at) < rebalance_idle_secs() {
+    let idle_eligible = now.saturating_sub(binding.last_used_at) >= rebalance_idle_secs();
+    let active_skew_eligible =
+        binding_account_dwell_secs(binding, now) >= active_rebalance_min_dwell_secs();
+    if !idle_eligible && !active_skew_eligible {
         return None;
     }
     let bound = scores.get(bound_index)?;
-    let (best_index, best) = scores.iter().enumerate().fold(
-        None,
-        |best: Option<(usize, &QuotaAwareCandidateScore)>, (index, score)| match best {
-            Some((_, current)) if current.score >= score.score => best,
-            _ => Some((index, score)),
-        },
-    )?;
+    let (best_index, best) = scores
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            if *index == bound_index {
+                return true;
+            }
+            let account_id = candidates[*index].0.id.as_str();
+            if idle_eligible {
+                !matches!(
+                    super::dynamic_pool::account_model_circuit_hint(account_id, model),
+                    super::dynamic_pool::DynamicCircuitHint::CoolingDown
+                )
+            } else {
+                is_candidate_healthy_for_rebalance(account_id, model)
+            }
+        })
+        .fold(
+            None,
+            |best: Option<(usize, &QuotaAwareCandidateScore)>, (index, score)| match best {
+                Some((_, current)) if current.score >= score.score => best,
+                _ => Some((index, score)),
+            },
+        )?;
     if best_index == bound_index {
         return None;
     }
@@ -274,7 +459,15 @@ pub(crate) fn rebalance_target(
     }
     let remaining_gain = best_remaining - bound_remaining;
     let score_gain = best.score - bound.score;
-    if remaining_gain < rebalance_min_remaining_gain() && score_gain < rebalance_min_score_gain() {
+    if idle_eligible {
+        if remaining_gain < rebalance_min_remaining_gain()
+            && score_gain < rebalance_min_score_gain()
+        {
+            return None;
+        }
+    } else if remaining_gain < active_rebalance_min_remaining_gain()
+        || !is_candidate_healthy_for_rebalance(candidates[best_index].0.id.as_str(), model)
+    {
         return None;
     }
     Some(best_index)
@@ -344,6 +537,22 @@ fn rebalance_min_score_gain() -> f64 {
         DEFAULT_REBALANCE_MIN_SCORE_GAIN,
     )
     .clamp(0.0, 1.0)
+}
+
+fn active_rebalance_min_remaining_gain() -> f64 {
+    env_f64_or(
+        ACTIVE_REBALANCE_MIN_REMAINING_GAIN_ENV,
+        DEFAULT_ACTIVE_REBALANCE_MIN_REMAINING_GAIN,
+    )
+    .clamp(0.0, 100.0)
+}
+
+fn active_rebalance_min_dwell_secs() -> i64 {
+    env_i64_or(
+        ACTIVE_REBALANCE_MIN_DWELL_SECS_ENV,
+        DEFAULT_ACTIVE_REBALANCE_MIN_DWELL_SECS,
+    )
+    .max(0)
 }
 
 fn snapshot_cache_ttl() -> Duration {
@@ -424,6 +633,17 @@ pub(crate) fn clear_snapshot_cache_for_tests() {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_recent_binding_switches_for_tests() {
+    if let Some(mutex) = RECENT_BINDING_SWITCHES.get() {
+        let mut guard = match mutex.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clear();
     }
 }
 
