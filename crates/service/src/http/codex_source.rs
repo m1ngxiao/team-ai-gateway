@@ -59,10 +59,20 @@ pub(crate) struct ResponseCreateWsRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ResponseInterruptWsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_partial_items: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub(crate) enum ResponsesWsRequest {
     #[serde(rename = "response.create")]
     ResponseCreate(ResponseCreateWsRequest),
+    #[serde(rename = "response.interrupt")]
+    ResponseInterrupt(ResponseInterruptWsRequest),
 }
 
 pub(crate) fn response_create_client_metadata(

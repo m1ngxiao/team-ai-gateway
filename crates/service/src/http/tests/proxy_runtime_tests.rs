@@ -5216,3 +5216,293 @@ async fn official_responses_websocket_recovers_stale_tool_output_after_task_boun
         .expect("stale-tool-output mock upstream shutdown timeout")
         .expect("join stale-tool-output mock upstream");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn official_responses_websocket_forwards_interrupt_and_accepts_follow_up_turn_on_same_socket()
+{
+    let _guard = crate::test_env_guard();
+    let db_path = new_test_db_path("codexmanager-proxy-runtime-ws-interrupt");
+    let storage = init_test_storage(&db_path);
+    let _db_guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws-interrupt mock upstream");
+    let upstream_addr = listener
+        .local_addr()
+        .expect("ws-interrupt mock upstream addr")
+        .to_string();
+    let (event_tx, mut upstream_events) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let upstream_handle = tokio::spawn(async move {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .expect("accept ws-interrupt upstream");
+        let mut websocket =
+            accept_hdr_async(stream, |_: &Request, response: Response| Ok(response))
+                .await
+                .expect("accept ws-interrupt upstream handshake");
+
+        // Turn 1: response.create
+        let turn1 = match websocket.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            other => panic!("expected turn 1 response.create, got {other:?}"),
+        };
+        event_tx.send(turn1).expect("record turn 1");
+        websocket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_int_1", "status": "in_progress" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send turn 1 created");
+
+        // In-flight interrupt frame
+        let interrupt = match websocket.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            other => panic!("expected in-flight response.interrupt, got {other:?}"),
+        };
+        event_tx.send(interrupt).expect("record interrupt");
+        websocket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_int_1",
+                        "status": "incomplete",
+                        "incomplete_details": { "reason": "interrupted" },
+                        "output": [],
+                        "usage": { "input_tokens": 120, "output_tokens": 15, "total_tokens": 135 }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send interrupted incomplete terminal");
+
+        // Turn 2 on the exact same upstream WebSocket (idle interrupt must not reach upstream)
+        let turn2 = match websocket.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            other => panic!("expected turn 2 response.create, got {other:?}"),
+        };
+        event_tx.send(turn2).expect("record turn 2");
+        for payload in [
+            serde_json::json!({
+                "type": "response.created",
+                "response": { "id": "resp_int_2", "status": "in_progress" }
+            }),
+            serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_int_2",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "steered ok" }]
+                    }],
+                    "usage": { "input_tokens": 140, "output_tokens": 8, "total_tokens": 148 }
+                }
+            }),
+        ] {
+            websocket
+                .send(Message::Text(payload.to_string().into()))
+                .await
+                .expect("send turn 2 event");
+        }
+
+        while let Some(Ok(msg)) = websocket.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    insert_api_key_record(
+        &storage,
+        "platform_key_ws_interrupt",
+        crate::apikey_profile::ROTATION_ACCOUNT,
+        Some(format!(
+            "http://{upstream_addr}/chatgpt.com/backend-api/codex"
+        )),
+    );
+    insert_account_and_token(&storage);
+    tokio::task::spawn_blocking(|| {
+        crate::gateway::reload_runtime_config_from_env();
+        let _ = crate::gateway::front_proxy_max_body_bytes();
+    })
+    .await
+    .expect("reload runtime config");
+
+    let state = ProxyState {
+        backend_base_url: "http://127.0.0.1:1".to_string(),
+        client: Client::new(),
+    };
+    let (front_addr, shutdown_tx, server_handle) = start_front_proxy_test_server(state).await;
+    let headers = [
+        ("OpenAI-Beta", "responses_websockets=2026-02-06"),
+        ("session_id", "session_ws_interrupt"),
+    ];
+    let request = build_ws_request(
+        &format!("ws://{front_addr}/v1/responses"),
+        "platform_key_ws_interrupt",
+        &headers,
+    );
+    let (mut client_ws, response) = connect_async(request)
+        .await
+        .expect("ws-interrupt client connects");
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Send Turn 1
+    client_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "input": "first turn"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send turn 1");
+
+    let upstream_turn1 = tokio::time::timeout(Duration::from_secs(5), upstream_events.recv())
+        .await
+        .expect("turn 1 upstream timeout")
+        .expect("turn 1 upstream frame");
+    let upstream_turn1_json: serde_json::Value =
+        serde_json::from_str(&upstream_turn1).expect("parse turn 1");
+    assert_eq!(upstream_turn1_json["type"], "response.create");
+
+    // Receive response.created from Turn 1
+    let created1 = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+        .await
+        .expect("turn 1 created timeout")
+        .expect("turn 1 created")
+        .expect("turn 1 created result");
+    let Message::Text(created1_text) = created1 else {
+        panic!("expected text frame for turn 1 created, got {created1:?}");
+    };
+    let created1_json: serde_json::Value =
+        serde_json::from_str(&created1_text).expect("parse turn 1 created");
+    assert_eq!(created1_json["type"], "response.created");
+
+    // Send in-flight response.interrupt
+    client_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "response.interrupt",
+                "discard_partial_items": false
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send in-flight response.interrupt");
+
+    let upstream_interrupt = tokio::time::timeout(Duration::from_secs(5), upstream_events.recv())
+        .await
+        .expect("interrupt upstream timeout")
+        .expect("interrupt upstream frame");
+    let upstream_interrupt_json: serde_json::Value =
+        serde_json::from_str(&upstream_interrupt).expect("parse upstream interrupt");
+    assert_eq!(upstream_interrupt_json["type"], "response.interrupt");
+    assert_eq!(upstream_interrupt_json["discard_partial_items"], false);
+
+    // Client receives response.incomplete without any gateway error
+    let interrupted_evt = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+        .await
+        .expect("turn 1 interrupted timeout")
+        .expect("turn 1 interrupted")
+        .expect("turn 1 interrupted result");
+    let Message::Text(interrupted_text) = interrupted_evt else {
+        panic!("expected text frame for interrupted turn 1, got {interrupted_evt:?}");
+    };
+    let interrupted_json: serde_json::Value =
+        serde_json::from_str(&interrupted_text).expect("parse interrupted turn 1");
+    assert_eq!(interrupted_json["type"], "response.incomplete");
+
+    // Send an idle response.interrupt (must be safely ignored) followed by Turn 2 on the same socket
+    client_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "response.interrupt",
+                "discard_partial_items": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send idle response.interrupt");
+    client_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "previous_response_id": "resp_int_1",
+                "input": "steered turn"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send turn 2");
+
+    let upstream_turn2 = tokio::time::timeout(Duration::from_secs(5), upstream_events.recv())
+        .await
+        .expect("turn 2 upstream timeout")
+        .expect("turn 2 upstream frame");
+    let upstream_turn2_json: serde_json::Value =
+        serde_json::from_str(&upstream_turn2).expect("parse turn 2");
+    assert_eq!(upstream_turn2_json["type"], "response.create");
+    assert_eq!(upstream_turn2_json["previous_response_id"], "resp_int_1");
+
+    for expected_type in ["response.created", "response.completed"] {
+        let evt = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+            .await
+            .expect("turn 2 event timeout")
+            .expect("turn 2 event")
+            .expect("turn 2 event result");
+        let Message::Text(text) = evt else {
+            panic!("expected text frame for turn 2 {expected_type}, got {evt:?}");
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&text).expect("parse turn 2 event");
+        assert_eq!(payload["type"], expected_type);
+        assert_ne!(payload["type"], "error");
+    }
+
+    let request_logs = loop {
+        let logs = storage
+            .list_request_logs(None, 10)
+            .expect("list ws-interrupt request logs");
+        let ws_logs: Vec<_> = logs
+            .into_iter()
+            .filter(|item| item.request_type.as_deref() == Some("ws"))
+            .collect();
+        if ws_logs.len() >= 2 {
+            break ws_logs;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut statuses: Vec<Option<i64>> = request_logs.iter().map(|item| item.status_code).collect();
+    statuses.sort();
+    assert_eq!(statuses, vec![Some(200), Some(499)]);
+
+    client_ws.close(None).await.expect("close ws-interrupt client");
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("front proxy shutdown timeout")
+        .expect("join front proxy");
+    tokio::time::timeout(Duration::from_secs(5), upstream_handle)
+        .await
+        .expect("ws-interrupt mock upstream shutdown timeout")
+        .expect("join ws-interrupt mock upstream");
+}

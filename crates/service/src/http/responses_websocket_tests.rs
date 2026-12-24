@@ -1,8 +1,9 @@
 use super::{
     apply_model_fast_policy_with_storage, build_socks5_connect_request,
-    build_upstream_websocket_request, infer_ws_terminal_status, inspect_ws_terminal_event,
+    build_upstream_websocket_request, expand_response_create_previous_response,
+    infer_ws_terminal_status, inspect_ws_terminal_event, inspect_ws_terminal_event_with_context,
     is_previous_response_not_found_terminal, is_upstream_account_rate_limits_ws_event,
-    load_ws_tool_call_registry, merge_client_metadata,
+    is_ws_response_interrupt_frame, load_ws_tool_call_registry, merge_client_metadata,
     missing_ws_tool_call_from_terminal, parse_websocket_target, parse_ws_usage,
     prepare_missing_ws_tool_call_retry, proxy_basic_auth_header,
     rebase_ws_request_for_account_change, remember_ws_tool_calls_from_upstream_event,
@@ -2093,4 +2094,111 @@ fn upstream_rate_limits_ws_event_is_filtered() {
     assert!(!is_upstream_account_rate_limits_ws_event(
         r#"{"type":"response.completed","response":{"id":"resp_1","output":[]}}"#
     ));
+}
+
+#[test]
+fn websocket_interrupt_frame_detection_and_terminal_classification() {
+    assert!(is_ws_response_interrupt_frame(
+        r#"{"type":"response.interrupt","discard_partial_items":true}"#
+    ));
+    assert!(is_ws_response_interrupt_frame(
+        r#"{"type":"response.interrupt"}"#
+    ));
+    assert!(!is_ws_response_interrupt_frame(
+        r#"{"type":"response.create","model":"gpt-5.4","input":"hello"}"#
+    ));
+    assert!(!is_ws_response_interrupt_frame("not-json"));
+
+    let cancelled = inspect_ws_terminal_event_with_context(
+        r#"{"type":"response.cancelled","response":{"id":"resp_cancel","output":[]}}"#,
+        false,
+    )
+    .expect("response.cancelled must be terminal");
+    assert_eq!(cancelled.status_code, 499);
+    assert!(cancelled.is_client_interrupt);
+    assert!(!should_attempt_ws_terminal_retry(
+        cancelled.status_code,
+        false
+    ));
+
+    let interrupted = inspect_ws_terminal_event_with_context(
+        r#"{"type":"response.interrupted","response":{"id":"resp_int","output":[]}}"#,
+        false,
+    )
+    .expect("response.interrupted must be terminal");
+    assert_eq!(interrupted.status_code, 499);
+    assert!(interrupted.is_client_interrupt);
+
+    let incomplete_by_reason = inspect_ws_terminal_event_with_context(
+        r#"{"type":"response.incomplete","response":{"id":"resp_inc_1","status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[]}}"#,
+        false,
+    )
+    .expect("interrupted response.incomplete must be terminal");
+    assert_eq!(incomplete_by_reason.status_code, 499);
+    assert!(incomplete_by_reason.is_client_interrupt);
+
+    let incomplete_by_flag = inspect_ws_terminal_event_with_context(
+        r#"{"type":"response.incomplete","response":{"id":"resp_inc_2","status":"incomplete","output":[]}}"#,
+        true,
+    )
+    .expect("client-interrupted response.incomplete must be terminal");
+    assert_eq!(incomplete_by_flag.status_code, 499);
+    assert!(incomplete_by_flag.is_client_interrupt);
+
+    let unexpected_incomplete = inspect_ws_terminal_event_with_context(
+        r#"{"type":"response.incomplete","response":{"id":"resp_inc_3","status":"incomplete","output":[]}}"#,
+        false,
+    )
+    .expect("unrequested response.incomplete must still be terminal");
+    assert_eq!(unexpected_incomplete.status_code, 502);
+    assert!(!unexpected_incomplete.is_client_interrupt);
+}
+
+#[test]
+fn completed_ws_response_cache_retains_interrupted_response_and_skips_bare_ack() {
+    let mut cache = CompletedWsResponseCache::default();
+    let input = json!([{
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "partial turn"}]
+    }]);
+    let interrupted_with_body = json!({
+        "type": "response.incomplete",
+        "response": {
+            "id": "resp_partial_1",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "interrupted"},
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "partial answer"}]
+            }]
+        }
+    })
+    .to_string();
+    assert!(cache
+        .observe_completed_response(interrupted_with_body.as_str(), None, &input)
+        .expect("interrupted response with payload should cache"));
+
+    let follow_up = json!({
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "previous_response_id": "resp_partial_1",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "steer follow-up"}]
+        }]
+    })
+    .to_string();
+    let expanded = expand_response_create_previous_response(follow_up.as_str(), &cache)
+        .expect("expand follow-up after interrupted response")
+        .expect("expanded frame");
+    let expanded_json: Value = serde_json::from_str(&expanded).expect("parse expanded frame");
+    assert!(expanded_json.get("previous_response_id").is_none());
+    assert_eq!(expanded_json["input"].as_array().map(Vec::len), Some(3));
+
+    assert!(!cache
+        .observe_completed_response(r#"{"type":"response.cancelled"}"#, None, &input)
+        .expect("bare response.cancelled ack should be ignored without error"));
 }

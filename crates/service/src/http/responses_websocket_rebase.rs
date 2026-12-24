@@ -180,27 +180,45 @@ impl CompletedWsResponseCache {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        if event_type != "response.completed" {
+        let is_completed = event_type == "response.completed";
+        if !matches!(
+            event_type.as_str(),
+            "response.completed"
+                | "response.incomplete"
+                | "response.cancelled"
+                | "response.canceled"
+                | "response.interrupted"
+        ) {
             return Ok(false);
         }
-        let response = terminal
-            .get("response")
-            .and_then(Value::as_object)
-            .ok_or_else(|| "completed websocket event is missing response object".to_string())?;
-        let response_id = response
+        let Some(response) = terminal.get("response").and_then(Value::as_object) else {
+            if is_completed {
+                return Err("completed websocket event is missing response object".to_string());
+            }
+            return Ok(false);
+        };
+        let Some(response_id) = response
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| "completed websocket response is missing a non-empty id".to_string())?
-            .to_string();
-        let output = response
-            .get("output")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                format!("completed websocket response {response_id} is missing output array")
-            })?;
+            .map(str::to_string)
+        else {
+            if is_completed {
+                return Err(
+                    "completed websocket response is missing a non-empty id".to_string()
+                );
+            }
+            return Ok(false);
+        };
+        let Some(output) = response.get("output").and_then(Value::as_array).cloned() else {
+            if is_completed {
+                return Err(format!(
+                    "completed websocket response {response_id} is missing output array"
+                ));
+            }
+            return Ok(false);
+        };
         let input = normalize_ws_response_input(input);
         let previous_response_id = previous_response_id
             .map(str::trim)

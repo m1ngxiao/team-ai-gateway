@@ -115,6 +115,7 @@ struct PendingWsRequestState {
     buffer_retry_preamble: bool,
     attempted_account_ids: HashSet<String>,
     retried_missing_tool_call_context: bool,
+    client_interrupted: bool,
 }
 
 type UpstreamWebsocketStream =
@@ -499,6 +500,10 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                 return;
             }
         };
+        if is_ws_response_interrupt_frame(next_text.as_str()) {
+            log::info!("event=responses_ws_idle_interrupt_ignored stage=initial");
+            continue;
+        }
         match maybe_handle_local_ws_usage_frame(
             &mut socket,
             &context,
@@ -592,6 +597,7 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
         ),
         attempted_account_ids: first_attempted_account_ids,
         retried_missing_tool_call_context: false,
+        client_interrupted: false,
     };
 
     if let Err(err) = upstream
@@ -720,6 +726,34 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                 };
                 match client_result {
                     Ok(Message::Text(text)) => {
+                        if is_ws_response_interrupt_frame(text.as_str()) {
+                            if let Some(pending) = pending_request.as_mut() {
+                                pending.client_interrupted = true;
+                                if let Err(send_err) = upstream
+                                    .stream
+                                    .send(UpstreamMessage::Text(text.to_string().into()))
+                                    .await
+                                {
+                                    log::warn!(
+                                        "event=responses_ws_interrupt_forward_failed trace_id={} account_id={} err={send_err}",
+                                        pending.log.trace_id,
+                                        upstream.account_id,
+                                    );
+                                } else {
+                                    log::info!(
+                                        "event=responses_ws_interrupt_forwarded trace_id={} account_id={}",
+                                        pending.log.trace_id,
+                                        upstream.account_id,
+                                    );
+                                }
+                            } else {
+                                log::info!(
+                                    "event=responses_ws_idle_interrupt_ignored stage=active_idle account_id={}",
+                                    upstream.account_id,
+                                );
+                            }
+                            continue;
+                        }
                         if pending_request.is_none() {
                             match maybe_handle_local_ws_usage_frame(
                                 &mut socket,
@@ -840,6 +874,7 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                     buffer_retry_preamble,
                                     attempted_account_ids,
                                     retried_missing_tool_call_context: false,
+                                    client_interrupted: false,
                                 };
                                 let (must_reselect_account, fresh_conversation_routing, fresh_route_strategy, fresh_route_source) = match ws_collect_routed_candidates(
                                     &context,
@@ -1065,14 +1100,22 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                             "upstream websocket disconnected before response completion",
                         );
                         if let Some(pending) = pending_request.take() {
+                            let (status, error_message) = if pending.client_interrupted {
+                                (
+                                    499,
+                                    "客户端主动中断响应(client interrupted response)".to_string(),
+                                )
+                            } else {
+                                (err.status, err.message.clone())
+                            };
                             finalize_ws_request_log(
                                 &context,
                                 &pending.log,
                                 Some(upstream.account_id.as_str()),
                                 Some(upstream.upstream_url.as_str()),
-                                err.status,
+                                status,
                                 crate::gateway::RequestLogUsage::default(),
-                                Some(err.message.clone()),
+                                Some(error_message),
                             );
                         }
                         send_ws_error_and_close(&mut socket, err, context.prefer_raw_errors).await;
@@ -1122,7 +1165,12 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                 text.as_str(),
                             );
                         }
-                        if let Some(terminal) = inspect_ws_terminal_event(text.as_str()) {
+                        if let Some(terminal) = inspect_ws_terminal_event_with_context(
+                            text.as_str(),
+                            pending_request
+                                .as_ref()
+                                .is_some_and(|pending| pending.client_interrupted),
+                        ) {
                             if terminal.is_websocket_connection_limit {
                                 if let Some(pending) = pending_request.as_mut() {
                                     let previous_account_id = upstream.account_id.clone();
@@ -1208,10 +1256,13 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                 &terminal,
                             );
                             let retry_result = if let Some(pending) = pending_request.as_mut() {
-                                if should_attempt_ws_terminal_retry(
-                                    terminal.status_code,
-                                    pending.forwarded_non_preamble_event,
-                                ) {
+                                if !pending.client_interrupted
+                                    && !terminal.is_client_interrupt
+                                    && should_attempt_ws_terminal_retry(
+                                        terminal.status_code,
+                                        pending.forwarded_non_preamble_event,
+                                    )
+                                {
                                     try_retry_ws_request_after_terminal(
                                         &context,
                                         &mut upstream,
@@ -1263,6 +1314,8 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                             *cap,
                                         );
                                     }
+                                }
+                                if terminal.status_code == 200 || terminal.is_client_interrupt {
                                     cache_completed_ws_response(
                                         &mut completed_responses,
                                         &pending.prepared,
@@ -1298,12 +1351,19 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                             // send succeeds. A disconnected client keeps its binding.
                             if let Some(pending) = completed_pending {
                                 if let Some(storage) = open_storage() {
+                                    let binding_status_code = if terminal.is_client_interrupt
+                                        && pending.forwarded_upstream_event
+                                    {
+                                        200
+                                    } else {
+                                        terminal.status_code
+                                    };
                                     match crate::gateway::conversation_binding::record_conversation_binding_terminal_response(
                                         &storage,
                                         pending.conversation_routing.as_ref(),
                                         &upstream.account,
                                         pending.prepared.model.as_deref(),
-                                        terminal.status_code,
+                                        binding_status_code,
                                     ) {
                                         Ok(outcome) => log::info!(
                                             "event=responses_ws_conversation_binding_recorded trace_id={} account_id={} outcome={}",
@@ -1428,14 +1488,22 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                 "upstream websocket closed before response completion",
                             );
                             if let Some(pending) = pending_request.take() {
+                                let (status, error_message) = if pending.client_interrupted {
+                                    (
+                                        499,
+                                        "客户端主动中断响应(client interrupted response)".to_string(),
+                                    )
+                                } else {
+                                    (err.status, err.message.clone())
+                                };
                                 finalize_ws_request_log(
                                     &context,
                                     &pending.log,
                                     Some(upstream.account_id.as_str()),
                                     Some(upstream.upstream_url.as_str()),
-                                    err.status,
+                                    status,
                                     crate::gateway::RequestLogUsage::default(),
-                                    Some(err.message.clone()),
+                                    Some(error_message),
                                 );
                             }
                             send_ws_error_and_close(&mut socket, err, context.prefer_raw_errors).await;
@@ -1517,14 +1585,22 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                 format!("receive upstream websocket frame failed: {read_err}"),
                             );
                             if let Some(pending) = pending_request.take() {
+                                let (status, error_message) = if pending.client_interrupted {
+                                    (
+                                        499,
+                                        "客户端主动中断响应(client interrupted response)".to_string(),
+                                    )
+                                } else {
+                                    (err.status, err.message.clone())
+                                };
                                 finalize_ws_request_log(
                                     &context,
                                     &pending.log,
                                     Some(upstream.account_id.as_str()),
                                     Some(upstream.upstream_url.as_str()),
-                                    err.status,
+                                    status,
                                     crate::gateway::RequestLogUsage::default(),
-                                    Some(err.message.clone()),
+                                    Some(error_message),
                                 );
                             }
                             send_ws_error_and_close(&mut socket, err, context.prefer_raw_errors).await;
@@ -1652,6 +1728,19 @@ fn authorize_websocket_request(
         },
         quota_headers,
     ))
+}
+
+fn is_ws_response_interrupt_frame(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .as_object()?
+                .get("type")?
+                .as_str()
+                .map(|t| t.trim() == "response.interrupt")
+        })
+        .unwrap_or(false)
 }
 
 fn is_upstream_account_rate_limits_ws_event(text: &str) -> bool {
@@ -2723,7 +2812,8 @@ async fn retry_pending_request_after_upstream_disconnect(
     completed_tool_calls: &CompletedWsToolCallCache,
     reason: &str,
 ) -> Result<bool, WsSessionError> {
-    if pending.forwarded_non_preamble_event
+    if pending.client_interrupted
+        || pending.forwarded_non_preamble_event
         || pending.upstream_disconnect_recovery_attempts
             >= RESPONSES_WS_MAX_PRE_COMPLETION_RECOVERY_ATTEMPTS
     {
@@ -2771,6 +2861,10 @@ async fn wait_for_client_request_and_reconnect_upstream(
         let Some(next_text) = receive_initial_request(socket).await? else {
             return Ok(None);
         };
+        if is_ws_response_interrupt_frame(next_text.as_str()) {
+            log::info!("event=responses_ws_idle_interrupt_ignored stage=reconnect_wait");
+            continue;
+        }
         match maybe_handle_local_ws_usage_frame(
             socket,
             context,
@@ -2813,6 +2907,7 @@ async fn wait_for_client_request_and_reconnect_upstream(
         buffer_retry_preamble: false,
         attempted_account_ids: HashSet::new(),
         retried_missing_tool_call_context: false,
+        client_interrupted: false,
     };
     match reconnect_upstream_for_pending_request(
         context,
@@ -4006,6 +4101,7 @@ struct WsTerminalEvent {
     error: Option<String>,
     is_usage_limit: bool,
     is_websocket_connection_limit: bool,
+    is_client_interrupt: bool,
 }
 
 fn should_rotate_ws_upstream(status_code: u16) -> bool {
@@ -4013,7 +4109,7 @@ fn should_rotate_ws_upstream(status_code: u16) -> bool {
 }
 
 fn should_attempt_ws_terminal_retry(status_code: u16, forwarded_non_preamble_event: bool) -> bool {
-    status_code != 200 && !forwarded_non_preamble_event
+    !matches!(status_code, 200 | 499) && !forwarded_non_preamble_event
 }
 
 fn detect_ws_terminal_unsupported_capability(
@@ -4065,7 +4161,12 @@ async fn try_retry_ws_request_after_terminal(
     completed_responses: &CompletedWsResponseCache,
     completed_tool_calls: &CompletedWsToolCallCache,
 ) -> Result<bool, WsSessionError> {
-    if !should_attempt_ws_terminal_retry(terminal.status_code, pending.forwarded_non_preamble_event)
+    if pending.client_interrupted
+        || terminal.is_client_interrupt
+        || !should_attempt_ws_terminal_retry(
+            terminal.status_code,
+            pending.forwarded_non_preamble_event,
+        )
     {
         return Ok(false);
     }
@@ -4254,7 +4355,33 @@ async fn try_rotate_ws_upstream_after_terminal(
     false
 }
 
+fn is_ws_interrupt_incomplete_reason(value: &Value) -> bool {
+    value
+        .pointer("/response/incomplete_details/reason")
+        .or_else(|| value.pointer("/incomplete_details/reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|reason| {
+            matches!(
+                reason.to_ascii_lowercase().as_str(),
+                "interrupted"
+                    | "client_interrupt"
+                    | "turn_interrupted"
+                    | "cancelled"
+                    | "canceled"
+                    | "user_cancelled"
+            )
+        })
+}
+
 fn inspect_ws_terminal_event(text: &str) -> Option<WsTerminalEvent> {
+    inspect_ws_terminal_event_with_context(text, false)
+}
+
+fn inspect_ws_terminal_event_with_context(
+    text: &str,
+    client_interrupted: bool,
+) -> Option<WsTerminalEvent> {
     let value = serde_json::from_str::<Value>(text).ok()?;
     let event_type = value
         .get("type")
@@ -4291,6 +4418,7 @@ fn inspect_ws_terminal_event(text: &str) -> Option<WsTerminalEvent> {
             error: error.or(Some(usage_limit_signal)),
             is_usage_limit: true,
             is_websocket_connection_limit: false,
+            is_client_interrupt: false,
         });
     }
     let is_websocket_connection_limit =
@@ -4302,6 +4430,7 @@ fn inspect_ws_terminal_event(text: &str) -> Option<WsTerminalEvent> {
             error: None,
             is_usage_limit: false,
             is_websocket_connection_limit: false,
+            is_client_interrupt: false,
         }),
         "response.failed" | "error" => Some(WsTerminalEvent {
             status_code: infer_ws_terminal_status(&value, error.as_deref()),
@@ -4309,14 +4438,45 @@ fn inspect_ws_terminal_event(text: &str) -> Option<WsTerminalEvent> {
             error: error.or(error_code),
             is_usage_limit: false,
             is_websocket_connection_limit,
+            is_client_interrupt: false,
         }),
-        "response.incomplete" => Some(WsTerminalEvent {
-            status_code: 502,
-            usage: parse_ws_usage(&value),
-            error: error.or_else(|| Some("连接中断（可能是网络波动或客户端主动取消）".to_string())),
-            is_usage_limit: false,
-            is_websocket_connection_limit: false,
-        }),
+        "response.cancelled" | "response.canceled" | "response.interrupted" => {
+            Some(WsTerminalEvent {
+                status_code: 499,
+                usage: parse_ws_usage(&value),
+                error: Some(error.unwrap_or_else(|| {
+                    "客户端主动中断响应(client interrupted response)".to_string()
+                })),
+                is_usage_limit: false,
+                is_websocket_connection_limit: false,
+                is_client_interrupt: true,
+            })
+        }
+        "response.incomplete" => {
+            if client_interrupted || is_ws_interrupt_incomplete_reason(&value) {
+                Some(WsTerminalEvent {
+                    status_code: 499,
+                    usage: parse_ws_usage(&value),
+                    error: Some(error.unwrap_or_else(|| {
+                        "客户端主动中断响应(client interrupted response)".to_string()
+                    })),
+                    is_usage_limit: false,
+                    is_websocket_connection_limit: false,
+                    is_client_interrupt: true,
+                })
+            } else {
+                Some(WsTerminalEvent {
+                    status_code: 502,
+                    usage: parse_ws_usage(&value),
+                    error: error.or_else(|| {
+                        Some("连接中断（可能是网络波动或客户端主动取消）".to_string())
+                    }),
+                    is_usage_limit: false,
+                    is_websocket_connection_limit: false,
+                    is_client_interrupt: false,
+                })
+            }
+        }
         _ => None,
     }
 }
