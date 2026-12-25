@@ -143,18 +143,23 @@ impl<'a> GatewayUpstreamExecutionContext<'a> {
             || self.original_path.contains("/responses/compact")
     }
 
-    /// Astra Ultra is a client-side orchestration mode. The gateway sees the
-    /// client model and the original `reasoning_effort=ultra`; upstream requests
-    /// are normalized to `max`.
+    /// Astra Ultra and Persistent are client-side orchestration modes that can
+    /// drive concurrent subagent turns. The gateway sees the client model and
+    /// the original `reasoning_effort=ultra|persistent|disabled`; upstream
+    /// requests are normalized to `max` / `disabled`.
     pub(in super::super) fn is_ultra_request(&self) -> bool {
         let model = self
             .client_model_for_log
             .or(self.model_for_log)
             .unwrap_or_default();
         model.to_ascii_lowercase().contains("ultra")
+            || self.client_reasoning_for_log.is_some_and(|effort| {
+                effort.trim().eq_ignore_ascii_case("ultra")
+                    || crate::reasoning_effort::is_persistent_mode_effort_value(effort)
+            })
             || self
-                .client_reasoning_for_log
-                .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("ultra"))
+                .reasoning_for_log
+                .is_some_and(crate::reasoning_effort::is_persistent_mode_effort_value)
     }
 
     pub(in super::super) fn effective_account_inflight_limit(&self) -> usize {
