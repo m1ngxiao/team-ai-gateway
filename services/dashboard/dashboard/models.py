@@ -279,7 +279,7 @@ class TerminalOrigins(ClosedModel):
 
 class SnapshotPolicy(ClosedModel):
     key_weekly_limit_cents: int = Field(default=96000, ge=0, le=9007199254740991)
-    key_max_concurrency: int = Field(default=3, ge=1, le=64)
+    key_max_concurrency: int = Field(default=3, ge=0, le=64)
     account_max_inflight: int = Field(default=5, ge=0, le=256)
 
 

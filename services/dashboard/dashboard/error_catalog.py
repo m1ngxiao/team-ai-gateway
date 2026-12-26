@@ -10,7 +10,7 @@ LAYER_META = {
     "gateway_pool": {
         "label": "网关与共享号池",
         "owner": "团队运维 / 网关容量",
-        "description": "中转站本地处理异常、3 账号共享池并发打满或账号触发短时冷却。",
+        "description": "中转站本地处理异常、共享号池在途打满或账号触发短时冷却。",
     },
     "upstream_openai": {
         "label": "OpenAI 上游波动",
@@ -57,7 +57,7 @@ CATALOG = [
         "category": "no_available_account",
         "title": "共享号池并发打满或无可用候选 (503)",
         "canonical": "共享号池无空闲可用账号 (no_available_account)",
-        "meaning": "3 个共享 GPT Pro 账号当前并发槽位已满（单号上限 5 路 / 总池 15 路），或候选账号正在短冷却恢复中。",
+        "meaning": "共享 GPT Pro 号池当前在途并发或恢复期槽位已满，或候选账号正在短冷却恢复中。",
         "action": "非个人额度问题；等待 3~10 秒重试即可。若高峰期频繁发生，建议错峰或评估扩容共享 Pro 账号数。",
     },
     {
@@ -77,7 +77,7 @@ CATALOG = [
         "category": "rate_limited",
         "title": "触发单 Key 并发保护上限 (429)",
         "canonical": "当前专属 Key 并发请求数已达上限",
-        "meaning": "同一专属 Key 已有请求正在生成（普通请求限单并发，AstraUltra 允许最多父请求+1子请求共 2 路）。",
+        "meaning": "同一专属 Key 同时运行的活跃请求轮次（WebSocket 生成轮次 + HTTP 流式请求统一计数，空闲连接不占槽）已达并发保护上限，且 FIFO 排队等待超时。",
         "action": "属于单人并发保护，不计入系统异常与净成功率；请等待上一条回复结束或在客户端停止旧任务后再发送新请求。",
     },
     {
@@ -87,7 +87,7 @@ CATALOG = [
         "category": "rate_limited",
         "title": "共享账号瞬时并发占用或短冷却 (429)",
         "canonical": "共享账号暂时不可用 / 进入短冷却 (account_temporarily_unavailable)",
-        "meaning": "绑定的共享 Pro 账号正处于上游秒级速率冷却或瞬时 5 路并发上限，网关触发临时避让保护。",
+        "meaning": "绑定的共享 Pro 账号正处于上游秒级速率冷却、过载恢复限流或瞬时在途上限，网关触发临时避让保护。",
         "action": "按 Retry-After 提示等待几秒后重试（通常 1~20 秒自动恢复），后续请求会路由至健康账号。",
     },
     {

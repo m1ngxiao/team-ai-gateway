@@ -216,7 +216,7 @@ def collect_public_policy(connection):
     policy = {}
     for col, min_val, max_val in (
         ("key_weekly_limit_cents", 0, 9007199254740991),
-        ("key_max_concurrency", 1, 64),
+        ("key_max_concurrency", 0, 64),
         ("account_max_inflight", 0, 256),
     ):
         val = row[col]
@@ -1165,15 +1165,15 @@ def key_weekly_limit_cents(config=None, db_policy=None):
 
 def key_max_concurrency(config=None, db_policy=None):
     for env_name in ("DASHBOARD_KEY_MAX_CONCURRENCY", "CODEXMANAGER_KEY_MAX_CONCURRENCY"):
-        parsed = _parse_policy_int(os.environ.get(env_name), 1, 64)
+        parsed = _parse_policy_int(os.environ.get(env_name), 0, 64)
         if parsed is not None:
             return parsed
     if isinstance(db_policy, dict):
-        parsed = _parse_policy_int(db_policy.get("key_max_concurrency"), 1, 64)
+        parsed = _parse_policy_int(db_policy.get("key_max_concurrency"), 0, 64)
         if parsed is not None:
             return parsed
     if isinstance(config, dict):
-        parsed = _parse_policy_int(config.get("key_max_concurrency"), 1, 64)
+        parsed = _parse_policy_int(config.get("key_max_concurrency"), 0, 64)
         if parsed is not None:
             return parsed
     return DEFAULT_KEY_MAX_CONCURRENCY

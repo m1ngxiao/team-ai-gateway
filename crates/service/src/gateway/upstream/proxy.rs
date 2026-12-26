@@ -536,15 +536,17 @@ fn record_concurrency_gate_rejection(
 const DEFAULT_KEY_MAX_CONCURRENCY: usize = 3;
 
 pub(crate) fn key_max_concurrency() -> usize {
-    std::env::var("CODEXMANAGER_KEY_MAX_CONCURRENCY")
+    match std::env::var("CODEXMANAGER_KEY_MAX_CONCURRENCY")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|limit| *limit > 0)
-        .map(|limit| limit.clamp(1, 32))
-        .unwrap_or(DEFAULT_KEY_MAX_CONCURRENCY)
+    {
+        Some(0) => 0,
+        Some(limit) => limit.clamp(1, 64),
+        None => DEFAULT_KEY_MAX_CONCURRENCY,
+    }
 }
 
-fn key_concurrency_wait_timeout() -> Duration {
+pub(crate) fn key_concurrency_wait_timeout() -> Duration {
     std::env::var("CODEXMANAGER_KEY_CONCURRENCY_WAIT_SECS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -1701,7 +1703,9 @@ pub(in super::super) fn proxy_validated_request(
         None
     } else {
         let base_limit = key_max_concurrency();
-        let max_active = if context.is_ultra_request() {
+        let max_active = if base_limit == 0 {
+            0
+        } else if context.is_ultra_request() {
             base_limit.max(2)
         } else {
             base_limit

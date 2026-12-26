@@ -29,7 +29,7 @@
         </div>
       </div>
       <div class="login-topbar-actions">
-        <span class="policy-ribbon mono">$960 / 7D · 3 并发排队 · 3× 美西专线</span>
+        <span class="policy-ribbon mono" id="login-policy-ribbon">周额度与 WS+HTTP 活跃并发策略同步</span>
         <button type="button" id="login-theme-toggle" class="btn subtle small theme-btn" aria-label="切换浅色或深色主题" aria-pressed="false">深色</button>
       </div>
     </div>
@@ -37,7 +37,7 @@
     <div class="login-shell">
       <div class="login-editorial">
         <h1>个人额度、共享号池与每日故障归因</h1>
-        <p class="login-lede">面向研发团队的只读调度观测台。实时核对个人 $960 滚动 7 天余量与下次释放窗口，掌控 3 个美西独立专线 GPT Pro 账号并发水位，并按层级拆解每日异常请求。</p>
+        <p class="login-lede">面向研发团队的只读调度观测台。实时核对个人滚动 7 天余量与下次释放窗口，统一观测 WebSocket 与 HTTP 活跃生成并发（空闲终端连接不占槽），并按层级拆解每日异常请求。</p>
 
         <div class="login-pillars">
           <div class="login-pillar">
@@ -46,7 +46,7 @@
             </span>
             <div>
               <strong>个人账户额度舱</strong>
-              <span>$960 滚动 7 天余量、单 Key 3 并发队列与下次释放倒计时</span>
+              <span>滚动 7 天余量、WS+HTTP 活跃并发保护（空闲连接不占槽）与下次释放倒计时</span>
             </div>
           </div>
           <div class="login-pillar">
@@ -55,7 +55,7 @@
             </span>
             <div>
               <strong>GPT 共享号池状态</strong>
-              <span>3 × Pro 20X 独立美西出口、上游余量与 x/15 实时并发槽位</span>
+              <span>共享 GPT Pro 专线号池、自适应过载恢复与实时 WS+HTTP 活跃在途水位</span>
             </div>
           </div>
           <div class="login-pillar">
@@ -117,13 +117,13 @@
                 <span>算力调度观测台</span>
               </div>
             </div>
-            <span class="policy-ribbon" id="topbar-policy-ribbon">周上限 $960 · 3并发排队 · 3×美西专线</span>
+            <span class="policy-ribbon" id="topbar-policy-ribbon">策略同步中…</span>
           </div>
 
           <div class="topbar-controls">
-            <div class="live-chip" id="live-chip" title="每 5 秒同步网关实时并发与账号池状态">
+            <div class="live-chip" id="live-chip" title="每 5 秒同步网关 WS + HTTP 实时活跃并发与账号池状态（空闲终端连接不占槽）">
               <span class="live-dot" id="live-dot" aria-hidden="true"></span>
-              <span class="live-text" id="live-summary">实时并发 — / 15</span>
+              <span class="live-text" id="live-summary">实时并发 同步中…</span>
             </div>
 
             <label class="perspective-wrap" for="global-member-select">

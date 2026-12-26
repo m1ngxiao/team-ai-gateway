@@ -251,14 +251,18 @@ mod trace_log;
 mod upstream;
 
 pub(crate) use concurrency::current_gateway_concurrency_recommendation;
+pub(crate) use key_gate::{acquire_key_concurrency_async, KeyConcurrencyGuard};
+#[cfg(test)]
+pub(crate) use key_gate::key_inflight_count;
 use metrics::{
-    account_inflight_count, acquire_account_inflight, begin_gateway_request,
     record_gateway_candidate_skip, record_gateway_cooldown_mark, record_gateway_failover_attempt,
-    record_gateway_request_outcome, try_acquire_account_inflight, AccountInFlightGuard,
+    try_acquire_account_inflight,
 };
 pub(crate) use metrics::{
-    begin_rpc_request, duration_to_millis, gateway_metrics_prometheus,
-    record_usage_refresh_outcome, GatewayCandidateSkipReason,
+    account_inflight_count, acquire_account_inflight, begin_gateway_request, begin_rpc_request,
+    duration_to_millis, gateway_metrics_prometheus, record_gateway_request_outcome,
+    record_usage_refresh_outcome, AccountInFlightGuard, GatewayCandidateSkipReason,
+    GatewayRequestGuard,
 };
 pub(super) use official_responses_http::normalize_official_responses_http_body_with_value;
 use protocol_adapter::build_gemini_error_body;
@@ -538,7 +542,7 @@ use route_quality::record_route_quality;
 pub(crate) use runtime_config::invalidate_account_proxy_client_cache as invalidate_account_proxy_cache;
 pub(crate) use runtime_config::upstream_client;
 pub(crate) use runtime_config::{account_max_inflight_limit, set_account_max_inflight_limit};
-pub(crate) use upstream::proxy::key_max_concurrency;
+pub(crate) use upstream::proxy::{key_concurrency_wait_timeout, key_max_concurrency};
 pub(crate) use runtime_config::{
     account_test_proxy_url_for_account, build_account_test_client_with_timeouts,
     current_codex_image_main_model,

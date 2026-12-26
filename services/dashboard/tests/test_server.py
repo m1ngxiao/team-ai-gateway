@@ -450,3 +450,35 @@ def test_tunnel_header_does_not_mutate_asgi_scheme_host_or_client(web_files):
     })
     assert response.status_code == 200
     assert response.json() == {"scheme": "http", "host": "stats.example.com", "client": "testclient"}
+
+
+def test_collect_live_inflight_parses_and_anonymizes_account_and_key_metrics(monkeypatch):
+    import io
+    from dashboard import server as dashboard_server
+
+    secret = "a" * 64
+    sample_metrics = (
+        'codexmanager_gateway_account_inflight{account_id="acct-raw-1"} 3\n'
+        'codexmanager_gateway_account_inflight{account_id="acct-raw-2"} 2\n'
+        'codexmanager_gateway_key_inflight{key_id="gk_raw_alpha"} 4\n'
+        'codexmanager_gateway_key_inflight{key_id="gk_raw_beta"} 1\n'
+    ).encode("utf-8")
+
+    class _FakeResp:
+        def __enter__(self):
+            return io.BytesIO(sample_metrics)
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(dashboard_server.urlrequest, "urlopen", lambda url, timeout=1.5: _FakeResp())
+    live = dashboard_server.collect_live_inflight(secret, metrics_url="http://127.0.0.1:48760/metrics")
+    assert live["available"] is True
+    assert live["total"] == 5
+    assert live["key_total"] == 5
+    expected_acct_1 = dashboard_server._public_account_id("acct-raw-1", secret)
+    expected_key_a = dashboard_server._public_key_id("gk_raw_alpha", secret)
+    assert live["accounts"][expected_acct_1] == 3
+    assert live["keys"][expected_key_a] == 4
+    assert "acct-raw-1" not in live["accounts"]
+    assert "gk_raw_alpha" not in live["keys"]

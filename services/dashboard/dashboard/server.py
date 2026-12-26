@@ -34,6 +34,7 @@ DEFAULT_RPC_TOKEN_FILE = "/run/gateway/rpc-token"
 DEFAULT_QUOTA_RESET_PASSWORD = ""
 GATEWAY_METRICS_URL = os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", DEFAULT_GATEWAY_METRICS_URL)
 _ACCOUNT_INFLIGHT_RE = re.compile(r'^codexmanager_gateway_account_inflight\{account_id="([^"]+)"\}\s+(\d+)')
+_KEY_INFLIGHT_RE = re.compile(r'^codexmanager_gateway_key_inflight\{key_id="([^"]+)"\}\s+(\d+)')
 
 
 class SnapshotCache:
@@ -87,20 +88,39 @@ def _public_account_id(raw_id, secret):
     return f"acct-{digest[:12]}"
 
 
+def _public_key_id(raw_id, secret):
+    digest = hmac.new(bytes.fromhex(secret), f"key:{raw_id}".encode(), hashlib.sha256).hexdigest()
+    return f"key-{digest[:12]}"
+
+
 def collect_live_inflight(id_secret=None, metrics_url: str | None = None):
     target_url = metrics_url or os.environ.get("DASHBOARD_GATEWAY_METRICS_URL", GATEWAY_METRICS_URL)
     try:
         with urlrequest.urlopen(target_url, timeout=1.5) as response:
             text = response.read(1_000_000).decode("utf-8", "replace")
     except Exception:
-        return {"accounts": {}, "total": 0, "available": False, "at": int(time.time())}
+        return {"accounts": {}, "keys": {}, "total": 0, "key_total": 0, "available": False, "at": int(time.time())}
     accounts = {}
+    keys = {}
     for line in text.splitlines():
-        match = _ACCOUNT_INFLIGHT_RE.match(line.strip())
+        stripped = line.strip()
+        match = _ACCOUNT_INFLIGHT_RE.match(stripped)
         if match:
             account_id = _public_account_id(match.group(1), id_secret) if id_secret else match.group(1)
             accounts[account_id] = int(match.group(2))
-    return {"accounts": accounts, "total": sum(accounts.values()), "available": True, "at": int(time.time())}
+            continue
+        key_match = _KEY_INFLIGHT_RE.match(stripped)
+        if key_match:
+            key_id = _public_key_id(key_match.group(1), id_secret) if id_secret else key_match.group(1)
+            keys[key_id] = int(key_match.group(2))
+    return {
+        "accounts": accounts,
+        "keys": keys,
+        "total": sum(accounts.values()),
+        "key_total": sum(keys.values()),
+        "available": True,
+        "at": int(time.time()),
+    }
 
 
 def _validate_plain_http_url(url: str, err_msg: str):

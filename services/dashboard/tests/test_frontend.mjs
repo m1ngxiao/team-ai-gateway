@@ -467,9 +467,12 @@ test("quota reset modal validates password case-sensitively via API without leak
   assert.equal(elements.get("quota-reset-modal").hidden, true);
 });
 
-test("truthful $480 / 3-concurrency rules, proxy isolation badge, and keyboard shortcuts", async () => {
+test("truthful policy copy, proxy isolation badge, and keyboard shortcuts", async () => {
   assert.ok(!html.includes("$240"), "index.html must not contain stale $240 copy");
   assert.ok(!html.includes("普通 1 并发"), "index.html must not contain stale 1-concurrency copy");
+  assert.ok(!html.includes("3 并发排队"), "index.html must not contain stale hardcoded 3-concurrency copy");
+  assert.ok(!html.includes("单 Key 3 并发"), "index.html must not contain stale hardcoded single-key 3-concurrency copy");
+  assert.ok(!html.includes("x/15"), "index.html must not contain stale hardcoded x/15 pool slots copy");
   assert.ok(!html.includes("60 秒快照同步"), "index.html must not contain stale 60s sync copy");
   assert.ok(!script.includes("$240"), "app.js must not contain stale $240 copy");
 
@@ -631,4 +634,44 @@ test("unlimited key, force_enabled account, and unlimited account_max_inflight p
   const accountsText = elements.get("accounts-card-grid").textContent;
   assert.match(accountsText, /突破限额/);
   assert.match(accountsText, /7 路 \(不限\)/);
+});
+
+test("unified WS+HTTP concurrency renders 0=unlimited, bounded 24-concurrency, and live per-key inflight", () => {
+  const { context, elements } = setup();
+  const boundedFixture = structuredClone(fixture);
+  boundedFixture.policy = {
+    key_weekly_limit_cents: 96000,
+    key_max_concurrency: 24,
+    account_max_inflight: 0,
+  };
+
+  vm.runInContext(
+    `applySnapshotResponse({ data: ${JSON.stringify(boundedFixture)}, stale: false, age_seconds: 1 });` +
+    `liveState = { available: true, total: 5, key_total: 5, accounts: { "acct-aaaaaaaaaaaa": 5 }, keys: { "key-bbbbbbbbbbbb": 3 } };` +
+    `updateLiveUI(); selectMember("key-bbbbbbbbbbbb");`,
+    context
+  );
+
+  assert.match(elements.get("topbar-policy-ribbon").textContent, /单Key 24并发排队/);
+  assert.match(elements.get("topbar-policy-ribbon").textContent, /单号并发不限/);
+  assert.match(elements.get("personal-cabin-body").textContent, /3 \/ 24 路在途 \(WS\+HTTP\)/);
+
+  vm.runInContext("renderKeysView();", context);
+  assert.match(elements.get("keys-summary-strip").textContent, /单Key 24 路活跃并发 \(WS\+HTTP\)/);
+  assert.match(elements.get("keys-table-body").textContent, /在途 3 路/);
+
+  vm.runInContext('openMemberDrawer(snapshot.keys[0]);', context);
+  assert.match(elements.get("drawer-body").textContent, /活跃并发 \(WS\+HTTP\)/);
+  assert.match(elements.get("drawer-body").textContent, /3 \/ 24 路在途 \(WS\+HTTP\)/);
+
+  // Switch policy to key_max_concurrency = 0 (unlimited)
+  const unlimitedKeyFixture = structuredClone(boundedFixture);
+  unlimitedKeyFixture.policy.key_max_concurrency = 0;
+  vm.runInContext(
+    `applySnapshotResponse({ data: ${JSON.stringify(unlimitedKeyFixture)}, stale: false, age_seconds: 1 });` +
+    `updateLiveUI();`,
+    context
+  );
+  assert.match(elements.get("topbar-policy-ribbon").textContent, /单Key并发不限/);
+  assert.match(elements.get("personal-cabin-body").textContent, /3 路在途 · 不限 \(WS\+HTTP\)/);
 });

@@ -116,6 +116,88 @@ struct PendingWsRequestState {
     attempted_account_ids: HashSet<String>,
     retried_missing_tool_call_context: bool,
     client_interrupted: bool,
+    _request_guard: crate::gateway::GatewayRequestGuard,
+    _key_concurrency_guard: Option<crate::gateway::KeyConcurrencyGuard>,
+    account_inflight_guard: Option<crate::gateway::AccountInFlightGuard>,
+}
+
+impl PendingWsRequestState {
+    fn bind_account_inflight(&mut self, account_id: &str) {
+        self.account_inflight_guard = None;
+        if !account_id.trim().is_empty() {
+            self.account_inflight_guard = Some(crate::gateway::acquire_account_inflight(account_id));
+        }
+    }
+}
+
+fn is_ws_control_request(prepared: &PreparedClientFrame) -> bool {
+    prepared
+        .model
+        .as_deref()
+        .is_some_and(|model| model.eq_ignore_ascii_case("codex-auto-review"))
+}
+
+fn is_ws_ultra_request(prepared: &PreparedClientFrame) -> bool {
+    let model = prepared
+        .client_model
+        .as_deref()
+        .or(prepared.model.as_deref())
+        .unwrap_or_default();
+    model.to_ascii_lowercase().contains("ultra")
+        || prepared
+            .client_reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("ultra"))
+}
+
+fn effective_ws_account_inflight_limit(prepared: &PreparedClientFrame) -> Option<usize> {
+    let limit = crate::gateway::account_max_inflight_limit();
+    if limit == 0 {
+        return None;
+    }
+    if is_ws_control_request(prepared) {
+        Some(limit)
+    } else {
+        Some(limit.saturating_sub(1).max(1))
+    }
+}
+
+async fn acquire_ws_key_concurrency_for_turn(
+    context: &WsRequestContext,
+    prepared: &PreparedClientFrame,
+) -> Result<Option<crate::gateway::KeyConcurrencyGuard>, WsSessionError> {
+    if is_ws_control_request(prepared) {
+        return Ok(None);
+    }
+    let base_limit = crate::gateway::key_max_concurrency();
+    let max_active = if base_limit == 0 {
+        0
+    } else if is_ws_ultra_request(prepared) {
+        base_limit.max(2)
+    } else {
+        base_limit
+    };
+    match crate::gateway::acquire_key_concurrency_async(
+        context.api_key.id.as_str(),
+        max_active,
+        crate::gateway::key_concurrency_wait_timeout(),
+    )
+    .await
+    {
+        Some(guard) => Ok(Some(guard)),
+        None => {
+            crate::gateway::record_gateway_request_outcome(
+                RESPONSES_ENDPOINT,
+                429,
+                Some("concurrency_gate"),
+            );
+            Err(WsSessionError::new(
+                429,
+                "rate_limit_exceeded",
+                "API Key 并发请求已达上限，请稍后重试",
+            ))
+        }
+    }
 }
 
 type UpstreamWebsocketStream =
@@ -545,6 +627,16 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
         return;
     }
 
+    let first_key_guard =
+        match acquire_ws_key_concurrency_for_turn(&context, &prepared_first).await {
+            Ok(guard) => guard,
+            Err(err) => {
+                record_rejected_ws_request(&context, &err);
+                send_ws_error_and_close(&mut socket, err, context.prefer_raw_errors).await;
+                return;
+            }
+        };
+
     let mut completed_tool_calls = if ws_request_has_tool_call_output(prepared_first.text.as_str())
     {
         load_ws_tool_call_registry(&context, &prepared_first).unwrap_or_default()
@@ -598,6 +690,11 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
         attempted_account_ids: first_attempted_account_ids,
         retried_missing_tool_call_context: false,
         client_interrupted: false,
+        _request_guard: crate::gateway::begin_gateway_request(),
+        _key_concurrency_guard: first_key_guard,
+        account_inflight_guard: Some(crate::gateway::acquire_account_inflight(
+            upstream.account_id.as_str(),
+        )),
     };
 
     if let Err(err) = upstream
@@ -840,6 +937,23 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                     let _ = upstream.stream.close(None).await;
                                     break;
                                 }
+                                let turn_key_guard =
+                                    match acquire_ws_key_concurrency_for_turn(&context, &prepared)
+                                        .await
+                                    {
+                                        Ok(guard) => guard,
+                                        Err(err) => {
+                                            record_rejected_ws_request(&context, &err);
+                                            send_ws_error_and_close(
+                                                &mut socket,
+                                                err,
+                                                context.prefer_raw_errors,
+                                            )
+                                            .await;
+                                            let _ = upstream.stream.close(None).await;
+                                            break;
+                                        }
+                                    };
                                 if ws_request_has_tool_call_output(prepared.text.as_str()) {
                                     if let Some(stored) =
                                         load_ws_tool_call_registry(&context, &prepared)
@@ -875,8 +989,11 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                     attempted_account_ids,
                                     retried_missing_tool_call_context: false,
                                     client_interrupted: false,
+                                    _request_guard: crate::gateway::begin_gateway_request(),
+                                    _key_concurrency_guard: turn_key_guard,
+                                    account_inflight_guard: None,
                                 };
-                                let (must_reselect_account, fresh_conversation_routing, fresh_route_strategy, fresh_route_source) = match ws_collect_routed_candidates(
+                                let (mut must_reselect_account, fresh_conversation_routing, fresh_route_strategy, fresh_route_source) = match ws_collect_routed_candidates(
                                     &context,
                                     &current_pending.prepared,
                                 ) {
@@ -909,6 +1026,18 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                     }
                                 };
                                 if !must_reselect_account {
+                                    if let Some(effective_limit) =
+                                        effective_ws_account_inflight_limit(&current_pending.prepared)
+                                    {
+                                        if crate::gateway::account_inflight_count(
+                                            upstream.account_id.as_str(),
+                                        ) >= effective_limit
+                                        {
+                                            must_reselect_account = true;
+                                        }
+                                    }
+                                }
+                                if !must_reselect_account {
                                     upstream.conversation_routing =
                                         fresh_conversation_routing.clone();
                                     upstream.route_strategy = fresh_route_strategy;
@@ -919,6 +1048,8 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                         Some(fresh_route_strategy.to_string());
                                     current_pending.log.route_source =
                                         Some(fresh_route_source.to_string());
+                                    current_pending
+                                        .bind_account_inflight(upstream.account_id.as_str());
                                 }
                                 if must_reselect_account {
                                     let previous_account_id = upstream.account_id.clone();
@@ -2628,6 +2759,30 @@ async fn connect_upstream_websocket_excluding_accounts(
         .collect::<Vec<_>>();
     drop(storage);
 
+    let candidates = if let Some(effective_limit) = effective_ws_account_inflight_limit(prepared) {
+        let with_capacity = candidates
+            .into_iter()
+            .filter(|(account, _)| {
+                crate::gateway::account_inflight_count(account.id.as_str()) < effective_limit
+            })
+            .collect::<Vec<_>>();
+        if with_capacity.is_empty() {
+            crate::gateway::record_gateway_request_outcome(
+                RESPONSES_ENDPOINT,
+                429,
+                Some("concurrency_gate"),
+            );
+            return Err(WsSessionError::new(
+                429,
+                "rate_limit_exceeded",
+                "账号并发已满，请稍后重试",
+            ));
+        }
+        with_capacity
+    } else {
+        candidates
+    };
+
     let ws_url = build_upstream_websocket_url(&context.effective_upstream_base)?;
     let mut last_error = None;
     for (account, token) in candidates {
@@ -2722,6 +2877,8 @@ async fn reconnect_upstream_for_pending_request(
     completed_responses: &CompletedWsResponseCache,
     completed_tool_calls: &CompletedWsToolCallCache,
 ) -> Result<ConnectedUpstreamWebsocket, WsSessionError> {
+    // Release any previous account inflight count before selecting a replacement candidate.
+    pending.account_inflight_guard = None;
     let mut previous_account_id = previous_account_id.map(str::to_owned);
     let mut excluded_account_ids = HashSet::new();
     if let Some(account_id) = previous_account_id.as_deref() {
@@ -2769,6 +2926,7 @@ async fn reconnect_upstream_for_pending_request(
             .await
         {
             Ok(()) => {
+                pending.bind_account_inflight(replacement.account_id.as_str());
                 if attempt > 1 {
                     log::info!(
                         "event=responses_ws_reconnect_send_recovered attempt={} account_id={}",
@@ -2895,6 +3053,13 @@ async fn wait_for_client_request_and_reconnect_upstream(
         record_rejected_ws_request(context, &err);
         return Err(err);
     }
+    let turn_key_guard = match acquire_ws_key_concurrency_for_turn(context, &prepared).await {
+        Ok(guard) => guard,
+        Err(err) => {
+            record_rejected_ws_request(context, &err);
+            return Err(err);
+        }
+    };
     let mut pending = PendingWsRequestState {
         log: begin_ws_request_log(context, &prepared, "unresolved", "upstream_reconnect"),
         prepared,
@@ -2908,6 +3073,9 @@ async fn wait_for_client_request_and_reconnect_upstream(
         attempted_account_ids: HashSet::new(),
         retried_missing_tool_call_context: false,
         client_interrupted: false,
+        _request_guard: crate::gateway::begin_gateway_request(),
+        _key_concurrency_guard: turn_key_guard,
+        account_inflight_guard: None,
     };
     match reconnect_upstream_for_pending_request(
         context,
@@ -4202,6 +4370,7 @@ async fn try_retry_ws_request_after_terminal(
         retry_text = Some(pending.prepared.text.clone());
     } else {
         let previous_account_id = upstream.account_id.clone();
+        pending.account_inflight_guard = None;
         if !try_rotate_ws_upstream_after_terminal(
             context,
             upstream,
@@ -4211,8 +4380,10 @@ async fn try_retry_ws_request_after_terminal(
         )
         .await
         {
+            pending.bind_account_inflight(upstream.account_id.as_str());
             return Ok(false);
         }
+        pending.bind_account_inflight(upstream.account_id.as_str());
         if upstream.account_id != previous_account_id {
             prepare_ws_request_for_new_connection(
                 pending,
@@ -4311,8 +4482,14 @@ async fn try_rotate_ws_upstream_after_terminal(
         .collect::<HashSet<_>>();
     drop(storage);
 
+    let effective_limit = effective_ws_account_inflight_limit(prepared);
     for (account, token) in candidates {
         if !attempted_account_ids.insert(account.id.clone()) {
+            continue;
+        }
+        if effective_limit.is_some_and(|limit| {
+            crate::gateway::account_inflight_count(account.id.as_str()) >= limit
+        }) {
             continue;
         }
         match connect_account_upstream_websocket(

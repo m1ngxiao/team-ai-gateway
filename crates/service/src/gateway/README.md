@@ -176,10 +176,10 @@
 
 行为：
 
-- 默认值是 `1`
-- 含义是同一账号默认只承载一个正在进行中的 gateway 上游请求
-- 当并发 Codex 会话较多时，候选预检会优先跳过已满载账号，避免多个长连接同时压到同一账号上
-- 如果你明确需要更高吞吐，可以显式调大；设置为 `0` 表示关闭该保护
+- 源码默认值为 `0`（不设单账号硬上限；显式配置正数时，普通请求按 `limit - 1` 保底 `1` 预留 1 个槽位给控制类请求）
+- 同时覆盖 HTTP/SSE 请求与 Responses WebSocket **活跃生成轮次**（`response.create` 到终态响应交付或断连；空闲保活 WebSocket 不占槽）
+- 即使设置为 `0`，网关仍会持续统计 HTTP + WebSocket 实时在途数，供 `quota_aware` 路由、新会话线程分流以及 `/metrics`（`codexmanager_gateway_account_inflight`）观测
+- 单 Key 并发上限通过 `CODEXMANAGER_KEY_MAX_CONCURRENCY` 控制（`1..=64` 并发排队，`0` 表示不限制），同样统一覆盖 HTTP 与 WebSocket 活跃生成轮次，并输出 `codexmanager_gateway_key_inflight` 指标
 
 ### 系统推导
 

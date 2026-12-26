@@ -35,7 +35,7 @@ const VIEW_META = {
 };
 
 const LAYER_META = {
-  gateway_pool: { label: "网关与共享号池", owner: "网关 / 容量迭代", tone: "rose", desc: "本地处理异常、3 号池并发打满或共享账号短冷却" },
+  gateway_pool: { label: "网关与共享号池", owner: "网关 / 容量迭代", tone: "rose", desc: "本地处理异常、共享号池在途打满或共享账号短冷却" },
   upstream_openai: { label: "OpenAI 上游波动", owner: "外部上游 / 网络", tone: "amber", desc: "官方模型容量繁忙、安全风控拦截或跨境流中断" },
   member_policy: { label: "个人额度与配置", owner: "成员 Key / 参数", tone: "sky", desc: "$960 滚动周额度满、单 Key 并发上限或 Key / 模型参数配置有误，净成功率已剔除" },
   client_cancelled: { label: "客户端主动取消", owner: "正常手动停止", tone: "muted", desc: "IDE 点击 Stop 或本地断连（499），净成功率已剔除" },
@@ -55,11 +55,11 @@ const ERROR_DICTIONARY_REF = [
     action: "属于网关自身 Bug 信号；v25 上线后正常应保持 0 次，若复现需立刻排查慢 SQL。" },
   { signature: "pool_exhausted", layer: "gateway_pool", severity: "warn", codes: [503],
     title: "共享号池并发打满或无可用候选 (503)",
-    meaning: "3 个共享 GPT Pro 账号当前并发槽位已满（单号上限 5 路 / 总池 15 路），或候选均在短冷却恢复中。",
+    meaning: "共享 GPT Pro 号池当前在途并发或恢复期槽位已满，或候选均在短冷却恢复中。",
     action: "非个人额度问题，等待 3~10 秒直接重试；若高峰频繁触发则需考虑错峰或扩容账号。" },
   { signature: "pool_cooldown", layer: "gateway_pool", severity: "warn", codes: [429],
     title: "共享账号瞬时并发占用或短冷却 (429)",
-    meaning: "绑定共享账号正处于上游秒级速率冷却或瞬时并发占满，网关触发短时避让保护。",
+    meaning: "绑定共享账号正处于上游秒级速率冷却、过载恢复限流或瞬时在途上限，网关触发短时避让保护。",
     action: "按 Retry-After 提示等待几秒后重试，系统会自动切换其余可用账号。" },
   { signature: "upstream_overloaded", layer: "upstream_openai", severity: "warn", codes: [502],
     title: "OpenAI 上游模型算力过载 (502)",
@@ -87,7 +87,7 @@ const ERROR_DICTIONARY_REF = [
     action: "属于个人额度保护，不计入系统异常与净成功率；在概览「个人账户额度舱」查看下一笔账单释放时间。" },
   { signature: "key_concurrency_limit", layer: "member_policy", severity: "info", codes: [429],
     title: "触发单 Key 并发保护上限 (429)",
-    meaning: "同一专属 Key 同时运行超过 3 并发上限，且 85 秒 FIFO 排队等待超时。",
+    meaning: "同一专属 Key 同时运行的活跃生成轮次（WS + HTTP 统一计数，空闲连接不占槽）达到并发保护上限，且 FIFO 排队等待超时。",
     action: "属于单人并发保护，不计入系统异常与净成功率；等待上一条请求返回完毕或停止旧任务后再重试。" },
   { signature: "auth_missing_or_invalid", layer: "member_policy", severity: "info", codes: [401, 403],
     title: "API Key 缺失或客户端配置有误 (401/403)",
@@ -387,12 +387,30 @@ function defaultWeeklyLimitCents() {
 
 function keyMaxConcurrencyOf() {
   const raw = snapshot?.policy?.key_max_concurrency;
-  return typeof raw === "number" && Number.isFinite(raw) && raw >= 1 ? raw : 3;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 3;
 }
 
 function accountMaxInflightOf() {
   const raw = snapshot?.policy?.account_max_inflight;
   return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 5;
+}
+
+function keyLiveInflightOf(keyId) {
+  if (!keyId || !liveState || !liveState.available) return null;
+  const liveKeys = liveState.keys || {};
+  const val = liveKeys[keyId];
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
+}
+
+function formatKeyConcurrencyStatus(inflight) {
+  const keyConc = keyMaxConcurrencyOf();
+  if (inflight === null) {
+    return keyConc === 0 ? "单Key并发不限 (WS+HTTP)" : `上限 ${keyConc} 路活跃并发 (WS+HTTP)`;
+  }
+  if (keyConc === 0) {
+    return `${inflight} 路在途 · 不限 (WS+HTTP)`;
+  }
+  return `${inflight} / ${keyConc} 路在途 (WS+HTTP)`;
 }
 
 function keyLimitCentsOf(k) {
@@ -423,16 +441,20 @@ function formatPolicyLimitShort(cents) {
 }
 
 function syncPolicyRibbon() {
-  const ribbon = byId("topbar-policy-ribbon");
-  if (!ribbon || !snapshot) return;
+  if (!snapshot) return;
   const limitCents = defaultWeeklyLimitCents();
   const keyConc = keyMaxConcurrencyOf();
   const acctCap = accountMaxInflightOf();
   const acctCount = (snapshot.accounts || []).length;
   const limitPart = limitCents === 0 ? "周限额 不限制" : `周上限 ${formatPolicyLimitShort(limitCents)}`;
+  const keyPart = keyConc === 0 ? "单Key并发不限" : `单Key ${keyConc}并发排队`;
   const capPart = acctCap === 0 ? "单号并发不限" : `单号 ${acctCap} 并发`;
   const poolPart = acctCount > 0 ? `${acctCount}×号池 · ${capPart}` : capPart;
-  ribbon.textContent = `${limitPart} · ${keyConc}并发排队 · ${poolPart}`;
+  const text = `${limitPart} · ${keyPart} · ${poolPart}`;
+  const ribbon = byId("topbar-policy-ribbon");
+  if (ribbon) ribbon.textContent = text;
+  const loginRibbon = byId("login-policy-ribbon");
+  if (loginRibbon) loginRibbon.textContent = text;
 }
 
 function currentKeys() {
@@ -670,6 +692,11 @@ function renderPersonalCabin() {
       unlimited
         ? `7 天累计已用 ${fmtCents(usedCents)} / 无周上限（仅统计参考消耗${tokenCapNote}）`
         : `7 天累计已用 ${fmtCents(usedCents)} / 上限 ${fmtCents(limitCents)}（已用 ${fmtPct(usedPct, 1)}${tokenCapNote}）`
+    ),
+    el(
+      "div",
+      "hero-subline num",
+      `活跃并发：${formatKeyConcurrencyStatus(keyLiveInflightOf(selected.id))} · 空闲连接不占槽`
     ),
     buildLinearMeter(remPct, tone)
   );
@@ -1376,11 +1403,13 @@ function renderKeysView() {
     return keyRemainingCentsOf(k) <= Math.max(100, Math.round(lim * 0.1));
   }).length;
   const total7dCents = keys.reduce((s, k) => s + (k.weekly_used_cents || 0), 0);
+  const keyConc = keyMaxConcurrencyOf();
+  const keyConcLabel = keyConc === 0 ? "单Key并发不限 (WS+HTTP)" : `单Key ${keyConc} 路活跃并发 (WS+HTTP)`;
   const nearLabel = defaultLimit === 0
     ? "接近或到达个人周上限"
     : `接近或到达 ${formatPolicyLimitShort(defaultLimit)} 上限`;
   byId("keys-summary-strip").replaceChildren(
-    el("div", "kpi-card", el("span", "kpi-label", "启用成员 Key"), el("span", "kpi-value num", `${enabled} / ${keys.length}`), el("span", "kpi-sub", unlimitedCount > 0 ? `其中 ${unlimitedCount} 个不限额` : "每人独立专属 Key")),
+    el("div", "kpi-card", el("span", "kpi-label", "启用成员 Key"), el("span", "kpi-value num", `${enabled} / ${keys.length}`), el("span", "kpi-sub", unlimitedCount > 0 ? `其中 ${unlimitedCount} 个不限额 · ${keyConcLabel}` : `${keyConcLabel} · 空闲连接不占槽`)),
     el("div", "kpi-card", el("span", "kpi-label", nearLabel), el("span", `kpi-value num ${nearLimit > 0 ? "tone-amber" : "tone-emerald"}`, `${nearLimit} 人`), el("span", "kpi-sub", "余量 <= 10% 预警（不限额除外）")),
     el("div", "kpi-card", el("span", "kpi-label", "当前成员 7 天已计费合计"), el("span", "kpi-value num", fmtCents(total7dCents)), el("span", "kpi-sub", "按滚动 168h 滑窗统计"))
   );
@@ -1430,11 +1459,18 @@ function renderKeysView() {
             )
           );
 
+      const liveKeyCount = keyLiveInflightOf(k.id);
       const row = el(
         "tr",
         `is-clickable${isFocused ? " is-focused" : ""}`,
         el("td", "", el("div", "cell-primary", k.label), el("div", "cell-sub mono", k.display_id || k.id)),
-        el("td", "", el("span", `badge tone-${k.status === "enabled" ? "emerald" : "muted"}`, k.status === "enabled" ? "已启用" : "已停用"), el("div", "cell-sub", k.group_name || "全部分组（未限制）")),
+        el(
+          "td",
+          "",
+          el("span", `badge tone-${k.status === "enabled" ? "emerald" : "muted"}`, k.status === "enabled" ? "已启用" : "已停用"),
+          liveKeyCount !== null && liveKeyCount > 0 ? el("span", "badge tone-sky", `在途 ${liveKeyCount} 路`) : null,
+          el("div", "cell-sub", k.group_name || "全部分组（未限制）")
+        ),
         el(
           "td",
           "",
@@ -1487,6 +1523,7 @@ function openMemberDrawer(keyItem) {
         ? el("div", "acct-fact", el("span", "", "Token 额度上限"), el("strong", "num", fmtTokens(keyItem.quota_limit_tokens)))
         : null,
       el("div", "acct-fact", el("span", "", "所属分组"), el("strong", "", keyItem.group_name || "全部分组（未限制）")),
+      el("div", "acct-fact", el("span", "", "活跃并发 (WS+HTTP)"), el("strong", "num", formatKeyConcurrencyStatus(keyLiveInflightOf(keyItem.id)))),
       el("div", "acct-fact", el("span", "", "最近活跃"), el("strong", "", fmtRelativeAge(keyItem.last_used_at, nowSec))),
       el("div", "acct-fact", el("span", "", "协议 / 策略"), el("strong", "mono", `${keyItem.protocol || "openai_compat"}`)),
       el(
@@ -1836,7 +1873,11 @@ function updateLiveUI({ redraw = true } = {}) {
     summary.textContent = `实时总并发 ${liveState.total} / ${cap}`;
     dot.setAttribute("class", liveState.total >= cap - 2 ? "live-dot is-busy" : "live-dot");
   }
-  if (redraw && activeView === "overview") renderPoolCabin();
+  if (redraw && activeView === "overview") {
+    renderPersonalCabin();
+    renderPoolCabin();
+  }
+  if (redraw && activeView === "keys") renderKeysView();
   if (redraw && activeView === "accounts") renderAccountsView();
 }
 

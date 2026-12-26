@@ -117,7 +117,9 @@ Claude 订阅账号池 Key 可使用 `POST /v1/messages`、`POST /v1/responses`�
 | `CODEXMANAGER_QUOTA_AWARE_REBALANCE_MIN_REMAINING_GAIN_PERCENT` | 触发额度迁移的最小剩余额度增益；默认 10 个百分点 |
 | `CODEXMANAGER_QUOTA_AWARE_REBALANCE_MIN_SCORE_GAIN` | 触发额度迁移的最小综合分增益；默认 0.08 |
 | `CODEXMANAGER_QUOTA_AWARE_SNAPSHOT_TTL_MS` | 进程内额度路由快照缓存时间；默认 3000 毫秒 |
-| `CODEXMANAGER_ACCOUNT_MAX_INFLIGHT` | 所有账号共同使用的单账号总在途上限；源码默认 0 |
+| `CODEXMANAGER_KEY_MAX_CONCURRENCY` | 单 Key 最大活跃并发轮次，统一覆盖 HTTP 流式请求与 WebSocket 活跃生成轮次（空闲连接不占槽）；源码默认 3，允许 1–64，设为 0 表示不限制 |
+| `CODEXMANAGER_KEY_CONCURRENCY_WAIT_SECS` | 单 Key 并发槽满时的 FIFO 排队等待秒数；默认 85，允许 5–180 |
+| `CODEXMANAGER_ACCOUNT_MAX_INFLIGHT` | 所有账号共同使用的单账号总在途上限（覆盖 HTTP 与 WebSocket 活跃生成轮次）；源码默认 0 表示不设硬上限，但仍统计实时在途供 `quota_aware` 调度和 `/metrics` 使用 |
 | `CODEXMANAGER_REQUEST_GATE_WAIT_TIMEOUT_MS` | 请求门等待限制；0 表示不额外配置该等待超时 |
 | `CODEXMANAGER_ENABLE_REQUEST_COMPRESSION` | ChatGPT Codex `/v1/responses` 流式请求体 zstd 压缩；源码与 Compose 默认 true |
 | `CODEXMANAGER_UPSTREAM_CONNECT_TIMEOUT_SECS` | 上游连接超时；源码默认 15 秒 |

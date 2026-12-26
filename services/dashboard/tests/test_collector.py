@@ -416,3 +416,31 @@ def test_account_weekly_cents_respects_secondary_weekly_reset(sample):
     acct = snap["accounts"][0]
     assert acct["weekly_reset_at"] == weekly_reset
     assert acct["weekly_used_cents"] == 250
+
+
+def test_key_max_concurrency_zero_unlimited_from_policy_and_env(sample, monkeypatch):
+    with sqlite3.connect(sample["db"]) as db:
+        db.execute(
+            "CREATE TABLE gateway_public_policy("
+            "singleton_id INTEGER PRIMARY KEY, key_weekly_limit_cents INTEGER NOT NULL, "
+            "key_max_concurrency INTEGER NOT NULL, account_max_inflight INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO gateway_public_policy VALUES(1, 96000, 0, 0, ?)",
+            (sample["now"],),
+        )
+    snap = collect(sample["config"], sample["now"])
+    assert snap["policy"] == {
+        "key_weekly_limit_cents": 96000,
+        "key_max_concurrency": 0,
+        "account_max_inflight": 0,
+    }
+
+    monkeypatch.setenv("DASHBOARD_KEY_MAX_CONCURRENCY", "24")
+    snap_bounded = collect(sample["config"], sample["now"])
+    assert snap_bounded["policy"]["key_max_concurrency"] == 24
+
+    monkeypatch.setenv("DASHBOARD_KEY_MAX_CONCURRENCY", "0")
+    snap_env_zero = collect(sample["config"], sample["now"])
+    assert snap_env_zero["policy"]["key_max_concurrency"] == 0

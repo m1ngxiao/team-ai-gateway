@@ -468,6 +468,7 @@ pub(crate) fn gateway_metrics_prometheus() -> String {
     let m = gateway_metrics_snapshot();
     let labeled = gateway_labeled_metrics_prometheus();
     let per_account = account_inflight_prometheus();
+    let per_key = key_inflight_prometheus();
     format!(
         "codexmanager_gateway_requests_total {}\n\
 codexmanager_gateway_requests_active {}\n\
@@ -496,7 +497,7 @@ codexmanager_http_queue_enqueue_failures_total {}\n\
 codexmanager_gateway_upstream_attempt_duration_milliseconds_total {}\n\
 codexmanager_gateway_upstream_attempt_duration_milliseconds_count {}\n\
 codexmanager_gateway_upstream_attempt_errors_total {}\n\
-{}{}",
+{}{}{}",
         m.total_requests,
         m.active_requests,
         m.account_inflight_total,
@@ -526,6 +527,7 @@ codexmanager_gateway_upstream_attempt_errors_total {}\n\
         m.gateway_upstream_attempt_errors,
         labeled,
         per_account,
+        per_key,
     )
 }
 
@@ -539,6 +541,18 @@ fn account_inflight_prometheus() -> String {
         let label = account_id.replace('\\', "\\\\").replace('"', "\\\"");
         text.push_str(&format!(
             "codexmanager_gateway_account_inflight{{account_id=\"{label}\"}} {count}\n"
+        ));
+    }
+    text
+}
+
+fn key_inflight_prometheus() -> String {
+    let entries = super::key_gate::key_inflight_snapshot();
+    let mut text = String::new();
+    for (key_id, count) in entries {
+        let label = key_id.replace('\\', "\\\\").replace('"', "\\\"");
+        text.push_str(&format!(
+            "codexmanager_gateway_key_inflight{{key_id=\"{label}\"}} {count}\n"
         ));
     }
     text

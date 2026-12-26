@@ -191,7 +191,7 @@ impl Storage {
                 updated_at = excluded.updated_at",
             params![
                 key_weekly_limit_cents.max(0),
-                key_max_concurrency.max(1),
+                key_max_concurrency.max(0),
                 account_max_inflight.max(0),
                 now
             ],
@@ -1243,7 +1243,7 @@ mod tests {
             4
         );
 
-        // Public policy upsert
+        // Public policy upsert (including 0 = unlimited for key concurrency and account inflight)
         storage.upsert_gateway_public_policy(0, 4, 0).unwrap();
         let row: (i64, i64, i64) = storage
             .conn
@@ -1254,6 +1254,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (0, 4, 0));
+
+        storage.upsert_gateway_public_policy(0, 0, 0).unwrap();
+        let unlimited_row: (i64, i64, i64) = storage
+            .conn
+            .query_row(
+                "SELECT key_weekly_limit_cents, key_max_concurrency, account_max_inflight FROM gateway_public_policy WHERE singleton_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(unlimited_row, (0, 0, 0));
+
+        storage.upsert_gateway_public_policy(-10, -5, -1).unwrap();
+        let clamped_row: (i64, i64, i64) = storage
+            .conn
+            .query_row(
+                "SELECT key_weekly_limit_cents, key_max_concurrency, account_max_inflight FROM gateway_public_policy WHERE singleton_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(clamped_row, (0, 0, 0));
     }
 
 }

@@ -5506,3 +5506,443 @@ async fn official_responses_websocket_forwards_interrupt_and_accepts_follow_up_t
         .expect("ws-interrupt mock upstream shutdown timeout")
         .expect("join ws-interrupt mock upstream");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn official_responses_websocket_tracks_inflight_metrics_only_during_active_turn() {
+    let _guard = crate::test_env_guard();
+    let db_path = new_test_db_path("codexmanager-proxy-runtime-ws-inflight");
+    let storage = init_test_storage(&db_path);
+    let _db_guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+    let _key_limit_guard = EnvGuard::set("CODEXMANAGER_KEY_MAX_CONCURRENCY", "0");
+    let _acct_limit_guard = EnvGuard::set("CODEXMANAGER_ACCOUNT_MAX_INFLIGHT", "0");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws-inflight mock upstream");
+    let upstream_addr = listener
+        .local_addr()
+        .expect("ws-inflight mock upstream addr")
+        .to_string();
+    let (turn_started_tx, mut turn_started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_tx, mut release_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let upstream_handle = tokio::spawn(async move {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .expect("accept ws-inflight upstream");
+        let mut websocket =
+            accept_hdr_async(stream, |_: &Request, response: Response| Ok(response))
+                .await
+                .expect("accept ws-inflight upstream handshake");
+
+        let _turn1 = match websocket.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            other => panic!("expected turn 1 response.create, got {other:?}"),
+        };
+        websocket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_inf_1", "status": "in_progress" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send created");
+        let _ = turn_started_tx.send(());
+        let _ = release_rx.recv().await;
+        websocket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_inf_1",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "ok" }]
+                        }],
+                        "usage": { "input_tokens": 10, "output_tokens": 2, "total_tokens": 12 }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send completed");
+
+        while let Some(Ok(msg)) = websocket.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    insert_api_key_record(
+        &storage,
+        "platform_key_ws_inflight",
+        crate::apikey_profile::ROTATION_ACCOUNT,
+        Some(format!(
+            "http://{upstream_addr}/chatgpt.com/backend-api/codex"
+        )),
+    );
+    insert_account_and_token(&storage);
+    tokio::task::spawn_blocking(|| {
+        crate::gateway::reload_runtime_config_from_env();
+        let _ = crate::gateway::front_proxy_max_body_bytes();
+    })
+    .await
+    .expect("reload runtime config");
+
+    let state = ProxyState {
+        backend_base_url: "http://127.0.0.1:1".to_string(),
+        client: Client::new(),
+    };
+    let (front_addr, shutdown_tx, server_handle) = start_front_proxy_test_server(state).await;
+    let headers = [("OpenAI-Beta", "responses_websockets=2026-02-06")];
+    let request = build_ws_request(
+        &format!("ws://{front_addr}/v1/responses"),
+        "platform_key_ws_inflight",
+        &headers,
+    );
+    let (mut client_ws, response) = connect_async(request)
+        .await
+        .expect("ws-inflight client connects");
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Idle WebSocket must hold zero account inflight and zero key inflight slots.
+    assert_eq!(
+        crate::gateway::account_inflight_count("acc_proxy_runtime_ws"),
+        0
+    );
+    assert_eq!(
+        crate::gateway::key_inflight_count("gk_proxy_runtime_ws"),
+        0
+    );
+
+    client_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "input": "hello inflight"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send turn 1");
+
+    tokio::time::timeout(Duration::from_secs(5), turn_started_rx.recv())
+        .await
+        .expect("turn started timeout")
+        .expect("turn started signal");
+    let created = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+        .await
+        .expect("created timeout")
+        .expect("created event")
+        .expect("created ok");
+    assert!(matches!(created, Message::Text(ref t) if t.contains("response.created")));
+
+    let metrics = crate::gateway::gateway_metrics_prometheus();
+    assert!(
+        metrics.contains("codexmanager_gateway_account_inflight{account_id=\"acc_proxy_runtime_ws\"} 1"),
+        "expected active WS account inflight in metrics, got:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("codexmanager_gateway_key_inflight{key_id=\"gk_proxy_runtime_ws\"} 1"),
+        "expected active WS key inflight in metrics, got:\n{metrics}"
+    );
+    assert!(
+        crate::gateway::account_inflight_count("acc_proxy_runtime_ws") == 1,
+        "account inflight count should be 1 while WS turn is active"
+    );
+    assert!(
+        crate::gateway::key_inflight_count("gk_proxy_runtime_ws") == 1,
+        "key inflight count should be 1 while WS turn is active"
+    );
+
+    release_tx.send(()).expect("release upstream completion");
+    let completed = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+        .await
+        .expect("completed timeout")
+        .expect("completed event")
+        .expect("completed ok");
+    assert!(matches!(completed, Message::Text(ref t) if t.contains("response.completed")));
+
+    // Wait briefly for post-delivery PendingWsRequestState drop while client WS remains open (idle).
+    let cleared = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if crate::gateway::account_inflight_count("acc_proxy_runtime_ws") == 0
+                && crate::gateway::key_inflight_count("gk_proxy_runtime_ws") == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        cleared.is_ok(),
+        "inflight counters must drop to 0 once WS turn finishes even while socket stays open"
+    );
+
+    client_ws.close(None).await.expect("close ws-inflight client");
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("front proxy shutdown timeout")
+        .expect("join front proxy");
+    tokio::time::timeout(Duration::from_secs(5), upstream_handle)
+        .await
+        .expect("mock upstream shutdown timeout")
+        .expect("join mock upstream");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn official_responses_websocket_enforces_and_unlocks_key_max_concurrency_on_active_turns() {
+    let _guard = crate::test_env_guard();
+    let db_path = new_test_db_path("codexmanager-proxy-runtime-ws-key-limit");
+    let storage = init_test_storage(&db_path);
+    let _db_guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+    let _key_limit_guard = EnvGuard::set("CODEXMANAGER_KEY_MAX_CONCURRENCY", "1");
+    let _key_wait_guard = EnvGuard::set("CODEXMANAGER_KEY_CONCURRENCY_WAIT_SECS", "5");
+    let _acct_limit_guard = EnvGuard::set("CODEXMANAGER_ACCOUNT_MAX_INFLIGHT", "0");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws-key-limit mock upstream");
+    let upstream_addr = listener
+        .local_addr()
+        .expect("ws-key-limit mock upstream addr")
+        .to_string();
+    let (release_tx, _) = tokio::sync::broadcast::channel::<()>(4);
+    let release_tx_clone = release_tx.clone();
+    let (active_tx, mut active_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let upstream_handle = tokio::spawn(async move {
+        let mut handles = Vec::new();
+        for idx in 0..3usize {
+            let Ok(Ok((stream, _))) =
+                tokio::time::timeout(Duration::from_secs(12), listener.accept()).await
+            else {
+                break;
+            };
+            let mut rx = release_tx_clone.subscribe();
+            let active_tx = active_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let mut websocket =
+                    accept_hdr_async(stream, |_: &Request, response: Response| Ok(response))
+                        .await
+                        .expect("accept upstream ws");
+                let Some(Ok(Message::Text(_))) = websocket.next().await else {
+                    return;
+                };
+                let resp_id = format!("resp_lim_{idx}");
+                let _ = websocket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "response.created",
+                            "response": { "id": resp_id, "status": "in_progress" }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                let _ = active_tx.send(());
+                let _ = rx.recv().await;
+                let _ = websocket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": format!("resp_lim_{idx}"),
+                                "status": "completed",
+                                "output": [],
+                                "usage": { "input_tokens": 5, "output_tokens": 1, "total_tokens": 6 }
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    });
+
+    insert_api_key_record(
+        &storage,
+        "platform_key_ws_limit",
+        crate::apikey_profile::ROTATION_ACCOUNT,
+        Some(format!(
+            "http://{upstream_addr}/chatgpt.com/backend-api/codex"
+        )),
+    );
+    insert_account_and_token(&storage);
+    tokio::task::spawn_blocking(|| {
+        crate::gateway::reload_runtime_config_from_env();
+        let _ = crate::gateway::front_proxy_max_body_bytes();
+    })
+    .await
+    .expect("reload runtime config");
+
+    let state = ProxyState {
+        backend_base_url: "http://127.0.0.1:1".to_string(),
+        client: Client::new(),
+    };
+    let (front_addr, shutdown_tx, server_handle) = start_front_proxy_test_server(state).await;
+    let headers = [("OpenAI-Beta", "responses_websockets=2026-02-06")];
+
+    // Both WebSocket connections succeed while idle even when KEY_MAX_CONCURRENCY=1.
+    let (mut ws1, r1) = connect_async(build_ws_request(
+        &format!("ws://{front_addr}/v1/responses"),
+        "platform_key_ws_limit",
+        &headers,
+    ))
+    .await
+    .expect("ws1 connects");
+    assert_eq!(r1.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let (mut ws2, r2) = connect_async(build_ws_request(
+        &format!("ws://{front_addr}/v1/responses"),
+        "platform_key_ws_limit",
+        &headers,
+    ))
+    .await
+    .expect("ws2 connects while idle");
+    assert_eq!(r2.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Start active turn on ws1 and hold it in flight.
+    ws1.send(Message::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "input": "turn on ws1"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send ws1 turn");
+    tokio::time::timeout(Duration::from_secs(5), active_rx.recv())
+        .await
+        .expect("ws1 active timeout")
+        .expect("ws1 active");
+    let _ = tokio::time::timeout(Duration::from_secs(5), ws1.next())
+        .await
+        .expect("ws1 created timeout");
+
+    // Concurrent turn on ws2 must wait 5s and receive 429 concurrency limit error.
+    ws2.send(Message::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "input": "turn on ws2"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send ws2 turn");
+    let err_evt = tokio::time::timeout(Duration::from_secs(8), ws2.next())
+        .await
+        .expect("ws2 429 timeout")
+        .expect("ws2 429 event")
+        .expect("ws2 429 ok");
+    match err_evt {
+        Message::Text(text) => {
+            let payload: serde_json::Value =
+                serde_json::from_str(&text).expect("parse ws2 429 payload");
+            assert_eq!(payload["status"], 429);
+            assert!(
+                text.contains("API Key 并发请求已达上限"),
+                "unexpected 429 payload: {text}"
+            );
+        }
+        other => panic!("expected 429 text event on ws2, got {other:?}"),
+    }
+
+    // Complete ws1 cleanly.
+    let _ = release_tx.send(());
+    let ws1_done = tokio::time::timeout(Duration::from_secs(5), ws1.next())
+        .await
+        .expect("ws1 done timeout")
+        .expect("ws1 done event")
+        .expect("ws1 done ok");
+    assert!(matches!(ws1_done, Message::Text(ref t) if t.contains("response.completed")));
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+
+    // Now unlock key concurrency to 0 (unlimited) and verify 2 simultaneous active WS turns succeed.
+    let _unlock_guard = EnvGuard::set("CODEXMANAGER_KEY_MAX_CONCURRENCY", "0");
+    assert_eq!(crate::gateway::key_max_concurrency(), 0);
+    let (mut ws3, _) = connect_async(build_ws_request(
+        &format!("ws://{front_addr}/v1/responses"),
+        "platform_key_ws_limit",
+        &headers,
+    ))
+    .await
+    .expect("ws3 connects");
+    let (mut ws4, _) = connect_async(build_ws_request(
+        &format!("ws://{front_addr}/v1/responses"),
+        "platform_key_ws_limit",
+        &headers,
+    ))
+    .await
+    .expect("ws4 connects");
+    for (ws, label) in [(&mut ws3, "ws3"), (&mut ws4, "ws4")] {
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "input": format!("concurrent {label}")
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send unlocked ws turn");
+    }
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), active_rx.recv())
+            .await
+            .expect("unlocked active timeout")
+            .expect("unlocked active");
+    }
+    assert_eq!(
+        crate::gateway::key_inflight_count("gk_proxy_runtime_ws"),
+        2,
+        "unlocked key_max_concurrency=0 must allow 2 active WS turns simultaneously and track both"
+    );
+    let _ = release_tx.send(());
+    for ws in [&mut ws3, &mut ws4] {
+        let mut saw_completed = false;
+        for _ in 0..4 {
+            let evt = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("unlocked evt timeout")
+                .expect("unlocked evt")
+                .expect("unlocked evt ok");
+            if matches!(evt, Message::Text(ref t) if t.contains("response.completed")) {
+                saw_completed = true;
+                break;
+            }
+        }
+        assert!(saw_completed, "unlocked concurrent WS turn must complete");
+        let _ = ws.close(None).await;
+    }
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("front proxy shutdown timeout")
+        .expect("join front proxy");
+    tokio::time::timeout(Duration::from_secs(15), upstream_handle)
+        .await
+        .expect("mock upstream shutdown timeout")
+        .expect("join mock upstream");
+}
